@@ -157,7 +157,10 @@ if [ -z "$SSG_LIST" ] || [ ! -f "$SSG_LIST" ]; then
 fi
 printf '%s\n' "$PATHS" > "$SSG_LIST"
 trap 'rm -f "$SSG_LIST"' EXIT
-export SSG_LIST SSG_MODE="$MODE" SSG_TOTAL
+# SSG_BASE is the ref a diff run compares against; the allowlist is read there
+# (GTM-8560). It is empty in --staged and --audit, which do not use it.
+SSG_BASE="$BASE"
+export SSG_LIST SSG_MODE="$MODE" SSG_TOTAL SSG_BASE
 
 python3 - <<'PY'
 import os, re, subprocess, sys, pathlib
@@ -189,13 +192,47 @@ VENDOR_MARKERS = ("vendor/modules.txt", "vendor/autoload.php")
 vendor_is_dependencies = any(pathlib.Path(m).is_file() for m in VENDOR_MARKERS)
 
 # Per-repo escape hatch: one path per line in .secret-scan-allow, reason after "#".
-allow = set()
-ap = pathlib.Path(".secret-scan-allow")
-if ap.is_file():
-    for line in ap.read_text().splitlines():
+#
+# WHICH COPY OF THE FILE COUNTS (GTM-8560). This used to read the working tree in
+# every mode, so one commit could add a secret-bearing file AND the allowlist line
+# that exempts it, and pass. An exemption now has to exist BEFORE the change under
+# scan: at HEAD for --staged (the pre-commit hook), at the base ref for a diff run
+# (CI). It must ALSO still be present in the copy being committed (the index and the
+# working tree for --staged, the working tree for a diff run), so a change that
+# REMOVES an allowlist line has that path scanned at once, as it was before.
+#
+# The result is the intersection, so it can only exempt FEWER paths than the old
+# working-tree read did, never more. A base that cannot be read (an unknown ref, or
+# a repo with no commit yet) contributes an empty set: no exemptions, fail closed.
+# --audit keeps reading the working tree, since it inspects the tree as it stands.
+def parse_allow(text):
+    out = set()
+    for line in text.splitlines():
         line = line.split("#", 1)[0].strip()
         if line:
-            allow.add(line)
+            out.add(line)
+    return out
+
+def allow_at(spec):
+    """The allowlist as git stores it at `spec` (e.g. HEAD:.secret-scan-allow, or
+    :.secret-scan-allow for the index); an empty set when git cannot read it."""
+    r = subprocess.run(["git", "show", spec], capture_output=True)
+    if r.returncode != 0:
+        return set()
+    return parse_allow(r.stdout.decode("utf-8", "replace"))
+
+ap = pathlib.Path(".secret-scan-allow")
+worktree_allow = parse_allow(ap.read_text()) if ap.is_file() else set()
+
+if mode == "audit":
+    allow = worktree_allow
+elif mode == "staged":
+    allow = (allow_at("HEAD:.secret-scan-allow")
+             & allow_at(":.secret-scan-allow")
+             & worktree_allow)
+else:
+    base = os.environ.get("SSG_BASE", "")
+    allow = (allow_at(base + ":.secret-scan-allow") if base else set()) & worktree_allow
 
 # Things that look like secrets but are not.
 #

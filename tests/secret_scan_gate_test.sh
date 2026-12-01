@@ -50,9 +50,22 @@ new_repo() {
 }
 
 # check <name> <expect: fail|pass> <repo-dir> [expected substring of the output]
+# runs the gate in --staged mode, the pre-commit hook's mode.
 check() {
-  local name="$1" expect="$2" d="$3" want="${4:-}" rc=0 out got
-  out="$(cd "$d" && bash "$GATE" --staged 2>&1)" || rc=$?
+  run_check "$1" "$2" "$3" "${4:-}" --staged
+}
+
+# check_base <name> <expect: fail|pass> <repo-dir> <base ref> [expected substring]
+# runs the gate as CI does, comparing HEAD against <base ref> (GTM-8560).
+check_base() {
+  run_check "$1" "$2" "$3" "${5:-}" --base "$4"
+}
+
+# run_check <name> <expect> <repo-dir> <want> <gate args...>
+run_check() {
+  local name="$1" expect="$2" d="$3" want="$4" rc=0 out got
+  shift 4
+  out="$(cd "$d" && bash "$GATE" "$@" 2>&1)" || rc=$?
   got="pass"
   [ "$rc" -ne 0 ] && got="fail"
   if [ "$got" != "$expect" ]; then
@@ -192,10 +205,73 @@ d="$(new_repo)"
 stage_file "$d" "secrets.sops" "SOME_API_TOKEN = $FAKE_AWS"
 check "sops_file_skipped" pass "$d" "1 encrypted or binary file type"
 
+# A legitimate exemption is committed on its own first, then the file it covers.
+# (Before GTM-8560 this case staged both together, which is the hole below.)
 d="$(new_repo)"
-stage_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-08-31"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-08-31"
 stage_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
 check "allowlisted_path_skipped" pass "$d" "1 allowlisted in .secret-scan-allow"
+
+echo
+echo "== GTM-8560: an exemption must exist BEFORE the change it exempts =="
+
+# THE HOLE. One commit adds the secret AND the allowlist line for it. The old
+# gate read the working tree's allowlist and passed this.
+d="$(new_repo)"
+stage_file "$d" ".secret-scan-allow" "config/known.js  # self-exempted"
+stage_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+check "staged_self_allowlist_is_red" fail "$d" "aws access key id"
+
+# The same hole in CI's mode: one branch commit adds both.
+d="$(new_repo)"
+base="$(git -C "$d" rev-parse HEAD)"
+stage_file "$d" ".secret-scan-allow" "config/known.js  # self-exempted"
+stage_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+git -C "$d" commit -qm "both at once" >/dev/null 2>&1
+check_base "base_self_allowlist_is_red" fail "$d" "$base" "aws access key id"
+
+# An allowlist line already on the base still exempts its path in CI.
+d="$(new_repo)"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-12-01"
+base="$(git -C "$d" rev-parse HEAD)"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+check_base "base_allowlist_line_exempts" pass "$d" "$base" "1 allowlisted in .secret-scan-allow"
+
+# Removing an allowlist line scans that path at once, as it always did: the
+# exemption must be present both before AND in the change, so this can only
+# exempt fewer paths than the old working-tree read, never more.
+d="$(new_repo)"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-12-01"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+stage_file "$d" ".secret-scan-allow" "# nothing exempt any more"
+printf 'OTHER_API_TOKEN = %s\n' "$FAKE_AWS" >> "$d/config/known.js"
+git -C "$d" add -A >/dev/null 2>&1
+check "staged_allowlist_removal_rescans" fail "$d" "aws access key id"
+
+d="$(new_repo)"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-12-01"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+base="$(git -C "$d" rev-parse HEAD)"
+commit_file "$d" ".secret-scan-allow" "# nothing exempt any more"
+printf 'OTHER_API_TOKEN = %s\n' "$FAKE_AWS" >> "$d/config/known.js"
+git -C "$d" add -A >/dev/null 2>&1
+git -C "$d" commit -qm "edit the no-longer-exempt file" >/dev/null 2>&1
+check_base "base_allowlist_removal_rescans" fail "$d" "$base" "aws access key id"
+
+# A repo with no commit yet has no HEAD, so nothing can be exempt.
+d="$(mktemp -d)"
+git -C "$d" init -q
+git -C "$d" config user.email t@t.t
+git -C "$d" config user.name t
+stage_file "$d" ".secret-scan-allow" "config/known.js  # first commit"
+stage_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+check "staged_no_head_has_no_exemptions" fail "$d" "aws access key id"
+
+# A base that cannot be read means no exemptions: fail closed.
+d="$(new_repo)"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-12-01"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+check_base "base_unreadable_has_no_exemptions" fail "$d" "no-such-ref-gtm8560" "aws access key id"
 
 echo
 echo "== false-positive classes measured in gtmify/app/vendor, all MUST PASS =="
