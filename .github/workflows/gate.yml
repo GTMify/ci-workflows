@@ -203,11 +203,11 @@ jobs:
             echo "!! secret scan M mismatch: the script says ${total} path(s) in scope, but this step counts ${in_scope} non-deletion plus ${deleted} deleted = $((in_scope + deleted)). The script and the step disagree on the diff."
             exit 1
           fi
-          # The script reads .secret-scan-allow from the working tree (line 193),
-          # so a PR could add a secret AND the allowlist line that exempts it, and
-          # every count above would balance. Diff mode only, and no parsing of the
-          # allowlist here: if this PR touches the file and the scan skipped
-          # anything as allowlisted, refuse. The script-level fix is GTM-8560.
+          # Second layer. Since GTM-8560 the script honors an allowlist line only
+          # when it is already on the base ref, so a PR cannot add a secret AND the
+          # line that exempts it. This check predates that fix and stays as a belt:
+          # diff mode only, and no parsing of the allowlist here; if this PR
+          # touches the file and the scan skipped anything as allowlisted, refuse.
           if [ "$allow_touched" -gt 0 ] && [ "$allowlisted" -gt 0 ]; then
             echo "!! secret scan allowlist refusal: this PR changes .secret-scan-allow and the scan skipped ${allowlisted} path(s) as allowlisted. An allowlist change must merge in its own PR first."
             exit 1

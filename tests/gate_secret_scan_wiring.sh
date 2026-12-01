@@ -180,7 +180,11 @@ secret_line > "$FX/settings.txt"
 printf 'settings.txt  # fixture: smuggled exemption\n' >> "$FX/.secret-scan-allow"
 git -C "$FX" add settings.txt .secret-scan-allow && git -C "$FX" commit -q -m allowsmuggle
 run_step diff main
-expect "allowlist change that exempts a path in the same diff is refused" nonzero "this PR changes .secret-scan-allow and the scan skipped 1 path(s) as allowlisted"
+# Since GTM-8560 the script itself refuses this: an exemption counts only when it
+# is already on the base, so the smuggled line exempts nothing and the secret is
+# found. The step's own allowlist refusal stays as a second layer, and is still
+# exercised below with a stub that reports an allowlisted skip.
+expect "allowlist change that exempts a path in the same diff is refused" nonzero "SECRET SCAN FAILED"
 
 # Allowlist-only change, real script: a line for a path NOT in the diff, so
 # nothing in the diff is skipped as allowlisted.
@@ -237,6 +241,17 @@ git -C "$FX" add notes.txt && git -C "$FX" commit -q -m mmismatch
 use_stub ">> secret scan passed. 1 of 5 path(s) checked, mode=diff."
 run_step diff main
 expect "stub: an M that is not in_scope + deleted is refused" nonzero "M mismatch: the script says 5 path(s) in scope, but this step counts 1 non-deletion plus 0 deleted = 1"
+
+# The step's second layer: a script that DID skip a path as allowlisted, in a PR
+# that changes .secret-scan-allow, is refused whatever the script concluded.
+scenario allowsmugglestub
+printf 'plain text\n' > "$FX/settings.txt"
+printf 'settings.txt  # fixture: smuggled exemption\n' >> "$FX/.secret-scan-allow"
+git -C "$FX" add settings.txt .secret-scan-allow && git -C "$FX" commit -q -m allowsmugglestub
+use_stub ">> secret scan passed. 1 of 2 path(s) checked, mode=diff.
+>>   skipped: 1 allowlisted in .secret-scan-allow"
+run_step diff main
+expect "stub: an allowlisted skip in a PR that changes the allowlist is refused" nonzero "this PR changes .secret-scan-allow and the scan skipped 1 path(s) as allowlisted"
 use_real
 
 echo ""
