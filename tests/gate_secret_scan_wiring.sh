@@ -254,6 +254,134 @@ run_step diff main
 expect "stub: an allowlisted skip in a PR that changes the allowlist is refused" nonzero "this PR changes .secret-scan-allow and the scan skipped 1 path(s) as allowlisted"
 use_real
 
+# GTM-8563: the summary and rest parses must not pipe into head. Under pipefail
+# a sed that writes after head has exited takes SIGPIPE and fails the step.
+# The shipped assignments are read out of the extracted run block, so these
+# cases prove what gate.yml ships rather than a copy kept here.
+SHIP_SUMMARY=$(grep -E '^[[:space:]]*summary=\$\(' "$WORK/step.tmpl" || true)
+SHIP_REST=$(grep -E '^[[:space:]]*rest=\$\(' "$WORK/step.tmpl" || true)
+# The pre GTM-8563 forms, verbatim: the reference the new form must equal.
+OLD_SUMMARY=$(cat <<'EOF'
+summary=$(printf '%s\n' "$out" | sed -n 's/^>> secret scan passed\. \([0-9][0-9]*\) of \([0-9][0-9]*\) path(s) checked.*/\1 \2/p' | head -n 1)
+EOF
+)
+OLD_REST=$(cat <<'EOF'
+rest=$(printf '%s\n' "$out" | sed -n 's/^>>   skipped: //p' | head -n 1)
+EOF
+)
+
+# (c) The wired step: exactly one of each assignment, and no pipe in either.
+pipe_free() {  # pipe_free <label> <shipped line>
+  local label="$1" line="$2"
+  if [ -z "$line" ] || [ "$(printf '%s\n' "$line" | wc -l | tr -d ' ')" -ne 1 ]; then
+    bad "(c) $label: expected exactly one assignment in the run block"
+  elif printf '%s' "$line" | grep -qF '|'; then
+    bad "(c) $label: the shipped assignment still pipes: $line"
+  else
+    ok "(c) $label: one assignment in the run block, no pipe"
+  fi
+}
+pipe_free "summary" "$SHIP_SUMMARY"
+pipe_free "rest" "$SHIP_REST"
+shipped_is_new() {
+  case "$SHIP_SUMMARY$SHIP_REST" in *'|'*) return 1 ;; esac
+  [ -n "$SHIP_SUMMARY" ] && [ -n "$SHIP_REST" ]
+}
+
+# Evaluates one assignment line against the contents of a file, in a fresh bash,
+# and prints "<exit status of the assignment>|<value>".
+assign() {  # assign <pipefail on|off> <assignment line> <var name> <input file>
+  bash --noprofile --norc -c '
+    if [ "$1" = on ]; then set -o pipefail; fi
+    out=$(cat "$4")
+    eval "$2"
+    rc=$?
+    printf "%s|%s" "$rc" "${!3}"' _ "$@"
+}
+
+# (a) Equivalence: the shipped form yields the old form's values, byte for byte,
+# on small inputs the old form handles without SIGPIPE.
+S1='>> secret scan passed. 7 of 9 path(s) checked, mode=diff.'
+S2='>> secret scan passed. 3 of 4 path(s) checked, mode=audit.'
+K1='>>   skipped: 2 deleted, 1 encrypted or binary file type'
+K2='>>   skipped: 5 allowlisted in .secret-scan-allow'
+EQ="$WORK/eq"
+mkdir -p "$EQ"
+printf '%s\n' "$S1" > "$EQ/summary_line_1"
+printf '%s\n' "noise" "$S1" "more noise" > "$EQ/summary_after_others"
+printf '%s\n' ">> secret scan skipped: no python3" "$K1" > "$EQ/no_summary"
+printf '%s\n' "$S1" "$S2" > "$EQ/two_summaries"
+printf '%s\n' "$S1" "noise" "$K1" > "$EQ/skipped_after_summary"
+printf '%s\n' "$S1" "noise" > "$EQ/no_skipped"
+printf '%s\n' "$S1" "$K1" "noise" "$K2" > "$EQ/two_skipped"
+: > "$EQ/empty"
+for name in summary_line_1 summary_after_others no_summary two_summaries skipped_after_summary no_skipped two_skipped empty; do
+  if ! shipped_is_new; then
+    bad "(a) $name: gate.yml still ships the piped form, so there is no new form to compare"
+    continue
+  fi
+  os=$(assign off "$OLD_SUMMARY" summary "$EQ/$name")
+  ns=$(assign off "$SHIP_SUMMARY" summary "$EQ/$name")
+  orr=$(assign off "$OLD_REST" rest "$EQ/$name")
+  nr=$(assign off "$SHIP_REST" rest "$EQ/$name")
+  if [ "$os" = "$ns" ] && [ "$orr" = "$nr" ]; then
+    ok "(a) $name: summary [$ns] and rest [$nr] equal the old form"
+  else
+    bad "(a) $name: summary old [$os] new [$ns], rest old [$orr] new [$nr]"
+  fi
+done
+
+# (b) The SIGPIPE drill under pipefail on about 1.5 MB of output, summary on
+# line 1 and the skipped line on line 2. "filler" pads with lines neither parse
+# matches; "repeated" pads with further summary and skipped lines, so the old
+# form's sed keeps writing after head has exited. The old form's exit statuses
+# are reported, not asserted; the shipped form must exit 0 with the first match
+# on all 20 runs.
+DR="$WORK/drill"
+mkdir -p "$DR"
+{
+  printf '%s\n' "$S1" "$K1"
+  i=0
+  while [ "$i" -lt 22000 ]; do
+    printf '>>   filler line %05d, matched by neither parse, padding the output\n' "$i"
+    i=$((i + 1))
+  done
+} > "$DR/filler"
+{
+  printf '%s\n' "$S1" "$K1"
+  i=0
+  while [ "$i" -lt 14000 ]; do
+    printf '%s\n' "$S2" "$K2"
+    i=$((i + 1))
+  done
+} > "$DR/repeated"
+for name in filler repeated; do
+  bytes=$(wc -c < "$DR/$name" | tr -d ' ')
+  old_bad=0
+  old_codes=""
+  new_bad=0
+  new_codes=""
+  run=0
+  while [ "$run" -lt 20 ]; do
+    os=$(assign on "$OLD_SUMMARY" summary "$DR/$name")
+    orr=$(assign on "$OLD_REST" rest "$DR/$name")
+    if [ "${os%%|*}" != 0 ] || [ "${orr%%|*}" != 0 ]; then old_bad=$((old_bad + 1)); fi
+    old_codes="$old_codes ${os%%|*}/${orr%%|*}"
+    ns=$(assign on "$SHIP_SUMMARY" summary "$DR/$name")
+    nr=$(assign on "$SHIP_REST" rest "$DR/$name")
+    if [ "$ns" != "0|7 9" ] || [ "$nr" != "0|2 deleted, 1 encrypted or binary file type" ]; then new_bad=$((new_bad + 1)); fi
+    new_codes="$new_codes ${ns%%|*}/${nr%%|*}"
+    run=$((run + 1))
+  done
+  echo "       | drill $name ($bytes bytes): old form failed $old_bad of 20 runs; summary/rest exit codes:$old_codes"
+  echo "       | drill $name ($bytes bytes): shipped form failed $new_bad of 20 runs; summary/rest exit codes:$new_codes"
+  if [ "$new_bad" -eq 0 ]; then
+    ok "(b) $name drill: shipped form exits 0 with the first match on 20 of 20 runs under pipefail"
+  else
+    bad "(b) $name drill: shipped form failed $new_bad of 20 runs under pipefail"
+  fi
+done
+
 echo ""
 echo "gate secret-scan wiring: ${pass} passed, ${fail} failed, of $((pass + fail))."
 [ "$fail" -eq 0 ]
