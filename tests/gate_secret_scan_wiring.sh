@@ -285,12 +285,24 @@ pipe_free "summary" "$SHIP_SUMMARY"
 pipe_free "rest" "$SHIP_REST"
 # (c) The whole run block, not only the two assignments: a `| head` on ANY line
 # is the same SIGPIPE hazard under pipefail.
-# block_head_pipes <file>: prints "<start line>:<line>" for each line that pipes
-# into head. Exit 0 found, 1 none, 2 or more the file could not be read, which
-# is never a pass. The shipped block and the fixtures below call this same code.
+# block_head_pipes <file>: joins each line ending in `|` or a `\` continuation
+# (trailing whitespace allowed) with the next, repeating while the joined line
+# still ends that way, then prints "<start line>:<logical line>" for each logical
+# line that pipes into head. Exit 0 found, 1 none, 2 or more the file could not
+# be read, which is never a pass. No pipe between awk and grep, so a failed join
+# cannot hide behind grep's "no match". The shipped block and the fixtures below
+# call this same code.
 block_head_pipes() {
-  [ -r "$1" ] || return 2
-  grep -nE '\|[[:space:]]*head([[:space:]]|$)' "$1"
+  local src="$1" joined="$1.joined" rc=0
+  [ -r "$src" ] || return 2
+  awk '
+    { if (buf == "") { start = NR; buf = $0 } else { buf = buf " " $0 } }
+    buf ~ /(\||\\)[[:space:]]*$/ { next }
+    { print start ":" buf; buf = "" }
+    END { if (buf != "") print start ":" buf }
+  ' "$src" > "$joined" || return 2
+  grep -E '\|[[:space:]]*head([[:space:]]|$)' "$joined" || rc=$?
+  return "$rc"
 }
 block_rc=0
 block_heads=$(block_head_pipes "$WORK/step.tmpl") || block_rc=$?
