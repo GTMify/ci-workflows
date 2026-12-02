@@ -285,23 +285,34 @@ pipe_free "summary" "$SHIP_SUMMARY"
 pipe_free "rest" "$SHIP_REST"
 # (c) The whole run block, not only the two assignments: a `| head` on ANY line
 # is the same SIGPIPE hazard under pipefail.
-# block_head_pipes <file>: joins each line ending in `|` or a `\` continuation
-# (trailing whitespace allowed) with the next, repeating while the joined line
-# still ends that way, then prints "<start line>:<logical line>" for each logical
-# line that pipes into head. Exit 0 found, 1 none, 2 or more the file could not
+# block_head_pipes <file>: joins each line ending in a single `|`, in `|&` or in
+# a `\` continuation (trailing whitespace allowed) with the next, repeating while
+# the joined line still ends that way, then prints "<start line>:<logical line>"
+# for each logical line that pipes into head. A line ending in `||` ends its
+# logical line, since `||` is not a pipe. While a line is being continued, a line
+# whose first non-blank character is `#` is skipped rather than joined, and the
+# logical line keeps the number of the line it STARTS on. A pipe is `|` or `|&`
+# not preceded by another `|`. Exit 0 found, 1 none, 2 or more the file could not
 # be read, which is never a pass. No pipe between awk and grep, so a failed join
 # cannot hide behind grep's "no match". The shipped block and the fixtures below
-# call this same code.
+# call this same code (GTM-9636).
+# Accepted gaps, because the check stays a text match:
+#   1. A single-quoted `| head`, such as printf '%s\n' 'avoid | head here', is
+#      still flagged. It fails closed, a false red.
+#   2. `| /usr/bin/head` and `| command head` are not caught. These are misses;
+#      catching them would mean parsing commands.
+#   3. Not parsed: double-quoted strings, heredocs, $'...' and escaped quotes.
 block_head_pipes() {
   local src="$1" joined="$1.joined" rc=0
   [ -r "$src" ] || return 2
   awk '
+    buf != "" && /^[[:space:]]*#/ { next }
     { if (buf == "") { start = NR; buf = $0 } else { buf = buf " " $0 } }
-    buf ~ /(\||\\)[[:space:]]*$/ { next }
+    buf ~ /(^|[^|])\|&?[[:space:]]*$/ || buf ~ /\\[[:space:]]*$/ { next }
     { print start ":" buf; buf = "" }
     END { if (buf != "") print start ":" buf }
   ' "$src" > "$joined" || return 2
-  grep -E '\|[[:space:]]*head([[:space:]]|$)' "$joined" || rc=$?
+  grep -E '(^|[^|])\|&?[[:space:]]*head([[:space:]]|$)' "$joined" || rc=$?
   return "$rc"
 }
 block_rc=0
