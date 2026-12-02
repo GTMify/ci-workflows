@@ -316,17 +316,33 @@ else
 fi
 # The same function must find a pipe into head split across lines, by a pipe at
 # the end of one line or a backslash continuation, and name the line it starts on.
+# It must also find `|&` into head, and a split pipe with a comment line between
+# the trailing `|` and head (GTM-9636).
 SPLIT="$WORK/split_pipe"
 mkdir -p "$SPLIT"
 printf '%s\n' 'produce_output |' '  head -n 1' > "$SPLIT/pipe_at_line_end"
 printf '%s\n' 'produce_output \' '  | head -n 1' > "$SPLIT/backslash_continuation"
-for name in pipe_at_line_end backslash_continuation; do
+printf '%s\n' 'produce_output |& head -n 1' > "$SPLIT/pipe_amp"
+printf '%s\n' 'produce_output |' '  # note' '  head -n 1' > "$SPLIT/comment_between"
+for name in pipe_at_line_end backslash_continuation pipe_amp comment_between; do
   split_rc=0
   split_found=$(block_head_pipes "$SPLIT/$name") || split_rc=$?
   if [ "$split_rc" -eq 0 ] && [ "$(printf '%s\n' "$split_found" | wc -l | tr -d ' ')" -eq 1 ] && [ "${split_found%%:*}" = 1 ]; then
     ok "(c) split fixture $name: found, starting on line 1: $split_found"
   else
     bad "(c) split fixture $name: wanted one match starting on line 1, got exit $split_rc and [$split_found]"
+  fi
+done
+# `||` is not a pipe, on one line or split after it, so neither may be flagged.
+printf '%s\n' 'scan || head -n 1 fallback.txt' > "$SPLIT/or_same_line"
+printf '%s\n' 'scan ||' '  head -n 1 fallback.txt' > "$SPLIT/or_split"
+for name in or_same_line or_split; do
+  quiet_rc=0
+  quiet_found=$(block_head_pipes "$SPLIT/$name") || quiet_rc=$?
+  if [ "$quiet_rc" -eq 1 ] && [ -z "$quiet_found" ]; then
+    ok "(c) quiet fixture $name: || is not a pipe, nothing found"
+  else
+    bad "(c) quiet fixture $name: wanted exit 1 and no output, got exit $quiet_rc and [$quiet_found]"
   fi
 done
 shipped_is_new() {
