@@ -285,23 +285,50 @@ pipe_free "summary" "$SHIP_SUMMARY"
 pipe_free "rest" "$SHIP_REST"
 # (c) The whole run block, not only the two assignments: a `| head` on ANY line
 # is the same SIGPIPE hazard under pipefail.
-# block_head_pipes <file>: joins each line ending in `|` or a `\` continuation
-# (trailing whitespace allowed) with the next, repeating while the joined line
-# still ends that way, then prints "<start line>:<logical line>" for each logical
-# line that pipes into head. Exit 0 found, 1 none, 2 or more the file could not
-# be read, which is never a pass. No pipe between awk and grep, so a failed join
-# cannot hide behind grep's "no match". The shipped block and the fixtures below
-# call this same code.
+# block_head_pipes <file>: joins each line ending in a single `|`, in `|&` or in
+# a `\` continuation (trailing whitespace allowed) with the next, repeating while
+# the joined line still ends that way, then prints "<start line>:<logical line>"
+# for each logical line that pipes into head. A line ending in `||` ends its
+# logical line, since `||` is not a pipe. While a line is being continued, a line
+# whose first non-blank character is `#` is skipped rather than joined, and the
+# logical line keeps the number of the line it STARTS on. A pipe is `|` or `|&`
+# not preceded by another `|`. A trailing `\` is stripped, with the whitespace
+# around it, before the next line is joined, so `| \` then head reads `| head`.
+# A trailing ` #...` comment is dropped from a line when what is left ends in a
+# pipe, so `cmd | # note` continues onto the next line. Exit 0 found, 1 none,
+# 2 or more the file could not be read, which is never a pass. No pipe between
+# awk and grep, so a failed join cannot hide behind grep's "no match". The
+# shipped block and the fixtures below call this same code (GTM-9636).
+# Accepted gaps, because the check stays a text match:
+#   1. A single-quoted `| head`, such as printf '%s\n' 'avoid | head here', is
+#      still flagged. It fails closed, a false red. So is a quoted `| #` that a
+#      head follows on the next line.
+#   2. `| /usr/bin/head` and `| command head` are not caught. These are misses;
+#      catching them would mean parsing commands.
+#   3. A pipe into a group, `| ( head -n 1 )` or `| { head -n 1; }`, is not
+#      caught, on one line or split. A miss, for the same reason.
+#   4. Not parsed: double-quoted strings, heredocs, $'...' and escaped quotes.
 block_head_pipes() {
   local src="$1" joined="$1.joined" rc=0
   [ -r "$src" ] || return 2
   awk '
-    { if (buf == "") { start = NR; buf = $0 } else { buf = buf " " $0 } }
-    buf ~ /(\||\\)[[:space:]]*$/ { next }
-    { print start ":" buf; buf = "" }
-    END { if (buf != "") print start ":" buf }
+    open && /^[[:space:]]*#/ { next }
+    {
+      line = $0; off = 0; rest = line
+      while (match(rest, /[[:space:]]#/)) {
+        pre = substr(line, 1, off + RSTART - 1)
+        if (pre ~ /(^|[^|])\|&?[[:space:]]*$/) { line = pre; break }
+        off += RSTART + RLENGTH - 1
+        rest = substr(line, off + 1)
+      }
+      if (open) { buf = buf " " line } else { start = NR; buf = line; open = 1 }
+    }
+    buf ~ /\\[[:space:]]*$/ { sub(/[[:space:]]*\\[[:space:]]*$/, "", buf); next }
+    buf ~ /(^|[^|])\|&?[[:space:]]*$/ { next }
+    { print start ":" buf; buf = ""; open = 0 }
+    END { if (open) print start ":" buf }
   ' "$src" > "$joined" || return 2
-  grep -E '\|[[:space:]]*head([[:space:]]|$)' "$joined" || rc=$?
+  grep -E '(^|[^|])\|&?[[:space:]]*head([[:space:]]|$)' "$joined" || rc=$?
   return "$rc"
 }
 block_rc=0
@@ -316,17 +343,35 @@ else
 fi
 # The same function must find a pipe into head split across lines, by a pipe at
 # the end of one line or a backslash continuation, and name the line it starts on.
+# It must also find `|&` into head, and a split pipe with a comment line between
+# the trailing `|` and head (GTM-9636).
 SPLIT="$WORK/split_pipe"
 mkdir -p "$SPLIT"
 printf '%s\n' 'produce_output |' '  head -n 1' > "$SPLIT/pipe_at_line_end"
 printf '%s\n' 'produce_output \' '  | head -n 1' > "$SPLIT/backslash_continuation"
-for name in pipe_at_line_end backslash_continuation; do
+printf '%s\n' 'produce_output |& head -n 1' > "$SPLIT/pipe_amp"
+printf '%s\n' 'produce_output |' '  # note' '  head -n 1' > "$SPLIT/comment_between"
+printf '%s\n' 'produce_output | \' '  head -n 1' > "$SPLIT/pipe_backslash"
+printf '%s\n' 'produce_output | # note' '  head -n 1' > "$SPLIT/pipe_trailing_comment"
+for name in pipe_at_line_end backslash_continuation pipe_amp comment_between pipe_backslash pipe_trailing_comment; do
   split_rc=0
   split_found=$(block_head_pipes "$SPLIT/$name") || split_rc=$?
   if [ "$split_rc" -eq 0 ] && [ "$(printf '%s\n' "$split_found" | wc -l | tr -d ' ')" -eq 1 ] && [ "${split_found%%:*}" = 1 ]; then
     ok "(c) split fixture $name: found, starting on line 1: $split_found"
   else
     bad "(c) split fixture $name: wanted one match starting on line 1, got exit $split_rc and [$split_found]"
+  fi
+done
+# `||` is not a pipe, on one line or split after it, so neither may be flagged.
+printf '%s\n' 'scan || head -n 1 fallback.txt' > "$SPLIT/or_same_line"
+printf '%s\n' 'scan ||' '  head -n 1 fallback.txt' > "$SPLIT/or_split"
+for name in or_same_line or_split; do
+  quiet_rc=0
+  quiet_found=$(block_head_pipes "$SPLIT/$name") || quiet_rc=$?
+  if [ "$quiet_rc" -eq 1 ] && [ -z "$quiet_found" ]; then
+    ok "(c) quiet fixture $name: || is not a pipe, nothing found"
+  else
+    bad "(c) quiet fixture $name: wanted exit 1 and no output, got exit $quiet_rc and [$quiet_found]"
   fi
 done
 shipped_is_new() {
