@@ -284,18 +284,39 @@ pipe_free() {  # pipe_free <label> <shipped line>
 pipe_free "summary" "$SHIP_SUMMARY"
 pipe_free "rest" "$SHIP_REST"
 # (c) The whole run block, not only the two assignments: a `| head` on ANY line
-# is the same SIGPIPE hazard under pipefail. grep exit 1 means no match; any
-# other non-zero exit means the block could not be read, which is not a pass.
+# is the same SIGPIPE hazard under pipefail.
+# block_head_pipes <file>: prints "<start line>:<line>" for each line that pipes
+# into head. Exit 0 found, 1 none, 2 or more the file could not be read, which
+# is never a pass. The shipped block and the fixtures below call this same code.
+block_head_pipes() {
+  [ -r "$1" ] || return 2
+  grep -nE '\|[[:space:]]*head([[:space:]]|$)' "$1"
+}
 block_rc=0
-block_heads=$(grep -nE '\|[[:space:]]*head([[:space:]]|$)' "$WORK/step.tmpl") || block_rc=$?
+block_heads=$(block_head_pipes "$WORK/step.tmpl") || block_rc=$?
 if [ "$block_rc" -eq 1 ]; then
   ok "(c) block: no | head on any line of the Secret scan run block"
 elif [ "$block_rc" -eq 0 ]; then
-  bad "(c) block: $(printf '%s\n' "$block_heads" | wc -l | tr -d ' ') line(s) of the Secret scan run block pipe into head (line:text, numbered within the block):"
+  bad "(c) block: $(printf '%s\n' "$block_heads" | wc -l | tr -d ' ') logical line(s) of the Secret scan run block pipe into head (start line:text, numbered within the block):"
   printf '%s\n' "$block_heads" | sed 's/^/       | /'
 else
-  bad "(c) block: could not read the extracted run block (grep exit $block_rc)"
+  bad "(c) block: could not read the extracted run block (exit $block_rc)"
 fi
+# The same function must find a pipe into head split across lines, by a pipe at
+# the end of one line or a backslash continuation, and name the line it starts on.
+SPLIT="$WORK/split_pipe"
+mkdir -p "$SPLIT"
+printf '%s\n' 'produce_output |' '  head -n 1' > "$SPLIT/pipe_at_line_end"
+printf '%s\n' 'produce_output \' '  | head -n 1' > "$SPLIT/backslash_continuation"
+for name in pipe_at_line_end backslash_continuation; do
+  split_rc=0
+  split_found=$(block_head_pipes "$SPLIT/$name") || split_rc=$?
+  if [ "$split_rc" -eq 0 ] && [ "$(printf '%s\n' "$split_found" | wc -l | tr -d ' ')" -eq 1 ] && [ "${split_found%%:*}" = 1 ]; then
+    ok "(c) split fixture $name: found, starting on line 1: $split_found"
+  else
+    bad "(c) split fixture $name: wanted one match starting on line 1, got exit $split_rc and [$split_found]"
+  fi
+done
 shipped_is_new() {
   case "$SHIP_SUMMARY$SHIP_REST" in *'|'*) return 1 ;; esac
   [ -n "$SHIP_SUMMARY" ] && [ -n "$SHIP_REST" ]
