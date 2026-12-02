@@ -335,7 +335,9 @@ printf '%s\n' 'produce_output |' '  head -n 1' > "$SPLIT/pipe_at_line_end"
 printf '%s\n' 'produce_output \' '  | head -n 1' > "$SPLIT/backslash_continuation"
 printf '%s\n' 'produce_output |& head -n 1' > "$SPLIT/pipe_amp"
 printf '%s\n' 'produce_output |' '  # note' '  head -n 1' > "$SPLIT/comment_between"
-for name in pipe_at_line_end backslash_continuation pipe_amp comment_between; do
+printf '%s\n' 'produce_output | \' '  head -n 1' > "$SPLIT/pipe_backslash"
+printf '%s\n' 'produce_output | # note' '  head -n 1' > "$SPLIT/pipe_trailing_comment"
+for name in pipe_at_line_end backslash_continuation pipe_amp comment_between pipe_backslash pipe_trailing_comment; do
   split_rc=0
   split_found=$(block_head_pipes "$SPLIT/$name") || split_rc=$?
   if [ "$split_rc" -eq 0 ] && [ "$(printf '%s\n' "$split_found" | wc -l | tr -d ' ')" -eq 1 ] && [ "${split_found%%:*}" = 1 ]; then
