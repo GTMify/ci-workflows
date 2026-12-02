@@ -283,6 +283,19 @@ pipe_free() {  # pipe_free <label> <shipped line>
 }
 pipe_free "summary" "$SHIP_SUMMARY"
 pipe_free "rest" "$SHIP_REST"
+# (c) The whole run block, not only the two assignments: a `| head` on ANY line
+# is the same SIGPIPE hazard under pipefail. grep exit 1 means no match; any
+# other non-zero exit means the block could not be read, which is not a pass.
+block_rc=0
+block_heads=$(grep -nE '\|[[:space:]]*head([[:space:]]|$)' "$WORK/step.tmpl") || block_rc=$?
+if [ "$block_rc" -eq 1 ]; then
+  ok "(c) block: no | head on any line of the Secret scan run block"
+elif [ "$block_rc" -eq 0 ]; then
+  bad "(c) block: $(printf '%s\n' "$block_heads" | wc -l | tr -d ' ') line(s) of the Secret scan run block pipe into head (line:text, numbered within the block):"
+  printf '%s\n' "$block_heads" | sed 's/^/       | /'
+else
+  bad "(c) block: could not read the extracted run block (grep exit $block_rc)"
+fi
 shipped_is_new() {
   case "$SHIP_SUMMARY$SHIP_REST" in *'|'*) return 1 ;; esac
   [ -n "$SHIP_SUMMARY" ] && [ -n "$SHIP_REST" ]
@@ -332,11 +345,15 @@ for name in summary_line_1 summary_after_others no_summary two_summaries skipped
 done
 
 # (b) The SIGPIPE drill under pipefail on about 1.5 MB of output, summary on
-# line 1 and the skipped line on line 2. "filler" pads with lines neither parse
-# matches; "repeated" pads with further summary and skipped lines, so the old
-# form's sed keeps writing after head has exited. The old form's exit statuses
-# are reported, not asserted; the shipped form must exit 0 with the first match
-# on all 20 runs.
+# line 1 and the skipped line on line 2. Only "repeated" can make the old form
+# misfire: its padding is further summary and skipped lines, which keep matching
+# after the first, so the old form's sed keeps writing after head has exited.
+# "filler" is a control: its padding matches neither parse, and sed writes only
+# matching lines, so it shows that size alone does not misfire. The old form's
+# exit statuses are asserted on "repeated" (at least 1 failure in 20 runs) and
+# only reported on "filler". The failing status is 141 (SIGPIPE) on macOS and 4
+# (a sed write error) on the ubuntu-24.04 runner's GNU sed. The shipped form
+# must exit 0 with the first match on all 20 runs of both inputs.
 DR="$WORK/drill"
 mkdir -p "$DR"
 {
@@ -379,6 +396,13 @@ for name in filler repeated; do
     ok "(b) $name drill: shipped form exits 0 with the first match on 20 of 20 runs under pipefail"
   else
     bad "(b) $name drill: shipped form failed $new_bad of 20 runs under pipefail"
+  fi
+  if [ "$name" = repeated ]; then
+    if [ "$old_bad" -ge 1 ]; then
+      ok "(b) repeated drill: old form failed $old_bad of 20 runs under pipefail"
+    else
+      bad "(b) repeated drill: the old form never failed in 20 runs under pipefail, so this drill cannot tell the forms apart"
+    fi
   fi
 done
 
