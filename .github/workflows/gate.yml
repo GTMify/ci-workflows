@@ -145,7 +145,7 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
-          summary=$(printf '%s\n' "$out" | sed -n 's/^>> secret scan passed\. \([0-9][0-9]*\) of \([0-9][0-9]*\) path(s) checked.*/\1 \2/p' | head -n 1)
+          summary=$(sed -n '/^>> secret scan passed\. \([0-9][0-9]*\) of \([0-9][0-9]*\) path(s) checked/{s/^>> secret scan passed\. \([0-9][0-9]*\) of \([0-9][0-9]*\) path(s) checked.*/\1 \2/p;q;}' <<<"$out")
           if [ -z "$summary" ]; then
             echo "!! secret scan printed no 'N of M path(s) checked' line, so its coverage is unknown. Refusing."
             exit 1
@@ -160,7 +160,7 @@ jobs:
           skipped=0
           deleted=0
           allowlisted=0
-          rest=$(printf '%s\n' "$out" | sed -n 's/^>>   skipped: //p' | head -n 1)
+          rest=$(sed -n '/^>>   skipped: /{s/^>>   skipped: //p;q;}' <<<"$out")
           while [ -n "$rest" ]; do
             part=${rest%%, *}
             if [ "$part" = "$rest" ]; then rest=""; else rest=${rest#*, }; fi
