@@ -274,6 +274,84 @@ commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
 check_base "base_unreadable_has_no_exemptions" fail "$d" "no-such-ref-gtm8560" "aws access key id"
 
 echo
+echo "== GTM-10456: a conflicted merge-up counts a REVIEWED parent's allowlist line =="
+
+# Each case below stops mid-merge: MERGE_HEAD is set, the conflict is resolved
+# by hand and staged, and the gate runs as the pre-commit hook would on the
+# resulting merge commit. A conflict is required because an unconflicted merge
+# auto-commits and git runs no pre-commit hook for it.
+#
+# merge_fixture <repo>: from the baseline, the "staging" branch changes
+# src/keep.js one way and the "feature" branch (left checked out) changes it
+# another, so merging staging into feature conflicts on that one file. The
+# caller adds whatever else each branch carries before the merge.
+merge_fixture() {
+  local d="$1"
+  git -C "$d" config core.hooksPath /dev/null
+  git -C "$d" config commit.gpgsign false
+  git -C "$d" branch -q feature
+  git -C "$d" checkout -q -b staging
+}
+
+# conflicted_merge <repo>: finish both branches' conflicting edits and start the
+# merge of staging into feature, which stops on the src/keep.js conflict; then
+# resolve it by hand and stage the resolution.
+conflicted_merge() {
+  local d="$1"
+  commit_file "$d" "src/keep.js" "staging side"
+  git -C "$d" checkout -q feature
+  commit_file "$d" "src/keep.js" "feature side"
+  git -C "$d" merge -q --no-edit staging >/dev/null 2>&1 || true
+  stage_file "$d" "src/keep.js" "resolved by hand"
+}
+
+# 1. The allow line exists only on staging, which origin/staging contains. It
+#    was reviewed there, so it predates this change on the parent merged in.
+d="$(new_repo)"
+merge_fixture "$d"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed on staging"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+conflicted_merge "$d"
+git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse MERGE_HEAD)"
+check "merge_up_of_reviewed_parent_passes" pass "$d" "1 allowlisted in .secret-scan-allow"
+
+# 2. The same merge, but the parent merged in is reachable from neither
+#    origin/staging nor origin/main. Both refs exist and point at the baseline,
+#    so the ancestor check, and nothing else, is what refuses it.
+d="$(new_repo)"
+base="$(git -C "$d" rev-parse HEAD)"
+merge_fixture "$d"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # never reviewed"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+conflicted_merge "$d"
+git -C "$d" update-ref refs/remotes/origin/staging "$base"
+git -C "$d" update-ref refs/remotes/origin/main "$base"
+check "merge_of_unreviewed_branch_is_red" fail "$d" "aws access key id"
+
+# 3. The parent merged in is reviewed and carries the plant but no allow line;
+#    the hand resolution adds one. Present on neither parent, so it is a
+#    self-allow and is refused.
+d="$(new_repo)"
+merge_fixture "$d"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+conflicted_merge "$d"
+git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse MERGE_HEAD)"
+stage_file "$d" ".secret-scan-allow" "config/known.js  # added in the resolution"
+check "merge_resolution_self_allow_is_red" fail "$d" "aws access key id"
+
+# 4. Both parents carry the allow line and the reviewed parent changes the
+#    exempt file; the merge result removes the line, so the path is scanned.
+d="$(new_repo)"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed 2026-12-01"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+merge_fixture "$d"
+commit_file "$d" "config/known.js" "$(printf 'SOME_API_TOKEN = %s\nOTHER_API_TOKEN = %s' "$FAKE_AWS" "$FAKE_AWS")"
+conflicted_merge "$d"
+git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse MERGE_HEAD)"
+stage_file "$d" ".secret-scan-allow" "# nothing exempt any more"
+check "merge_result_allow_removal_rescans" fail "$d" "aws access key id"
+
+echo
 echo "== false-positive classes measured in gtmify/app/vendor, all MUST PASS =="
 
 # Stripe has printed this key in its own public API reference for years. It

@@ -205,6 +205,21 @@ vendor_is_dependencies = any(pathlib.Path(m).is_file() for m in VENDOR_MARKERS)
 # working-tree read did, never more. A base that cannot be read (an unknown ref, or
 # a repo with no commit yet) contributes an empty set: no exemptions, fail closed.
 # --audit keeps reading the working tree, since it inspects the tree as it stands.
+#
+# THE ONE MERGE CASE (GTM-10456). On a conflicted merge-up the pre-commit hook runs
+# with HEAD at the branch tip, while an allowlist line can arrive through
+# MERGE_HEAD, the parent being merged in. If that parent is the staging tip, the
+# line was already reviewed and CI-gated there, so it DOES predate the change, yet
+# reading only HEAD dropped it and refused the merge. So in --staged mode, and only
+# when `git rev-parse -q --verify MERGE_HEAD` resolves, the "before" set is
+# HEAD's allowlist UNION MERGE_HEAD's, and the MERGE_HEAD half counts ONLY when
+# MERGE_HEAD is an ancestor of refs/remotes/origin/staging or
+# refs/remotes/origin/main (`git merge-base --is-ancestor`). A missing protected
+# ref, or any git error, contributes nothing: fail closed. The union is still
+# intersected with the index and the working tree. So merging an unreviewed
+# branch gets no exemption from it; a line the merge resolution adds (present on
+# neither parent) is refused; and a line the merge result removes has its path
+# scanned at once. With no MERGE_HEAD, and in every other mode, nothing here changes.
 def parse_allow(text):
     out = set()
     for line in text.splitlines():
@@ -221,13 +236,43 @@ def allow_at(spec):
         return set()
     return parse_allow(r.stdout.decode("utf-8", "replace"))
 
+PROTECTED_REFS = ("refs/remotes/origin/staging", "refs/remotes/origin/main")
+
+def merge_head_sha():
+    """The commit MERGE_HEAD names, or "" when there is no merge in progress or
+    git cannot resolve it."""
+    r = subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}"],
+                       capture_output=True)
+    if r.returncode != 0:
+        return ""
+    sha = r.stdout.decode("utf-8", "replace").strip()
+    return sha if re.fullmatch(r"[0-9a-f]{40,64}", sha) else ""
+
+def merge_head_is_reviewed(sha):
+    """True only when `sha` is an ancestor of a protected remote ref that exists
+    locally. A missing ref or any git error counts as not reviewed."""
+    for ref in PROTECTED_REFS:
+        v = subprocess.run(["git", "rev-parse", "-q", "--verify", ref + "^{commit}"],
+                           capture_output=True)
+        if v.returncode != 0:
+            continue
+        a = subprocess.run(["git", "merge-base", "--is-ancestor", sha, ref],
+                           capture_output=True)
+        if a.returncode == 0:
+            return True
+    return False
+
 ap = pathlib.Path(".secret-scan-allow")
 worktree_allow = parse_allow(ap.read_text()) if ap.is_file() else set()
 
 if mode == "audit":
     allow = worktree_allow
 elif mode == "staged":
-    allow = (allow_at("HEAD:.secret-scan-allow")
+    before = allow_at("HEAD:.secret-scan-allow")
+    merge_sha = merge_head_sha()
+    if merge_sha and merge_head_is_reviewed(merge_sha):
+        before = before | allow_at(merge_sha + ":.secret-scan-allow")
+    allow = (before
              & allow_at(":.secret-scan-allow")
              & worktree_allow)
 else:
