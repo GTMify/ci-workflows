@@ -348,6 +348,28 @@ PATTERNS = [
                 r"""\s*[:=]\s*['"]?"""
                 r"""(?!process\.env\.|app\.env\.|import\.meta\.env\.|os\.environ|ENV\[|\$\{|\$[A-Za-z_])"""
                 r"""[A-Za-z0-9_\-.]{20,}""")),
+    # GTM-12787: twelve fixed-prefix vendor shapes the transcript redactor found
+    # missing. Appended, never interleaved: the redactor vendors this list and
+    # drift-checks it as one ordered block. Bearer and cookie values, generic URL
+    # userinfo and lowercase assignments stay redactor-only, since they match
+    # ordinary code and docs and a gate pattern for them would block real commits.
+    # No class below admits a bracket or angle bracket, so none can match a
+    # redaction marker.
+    ("google api key",         re.compile(r"\bAIza[0-9A-Za-z_-]{35}")),
+    ("google oauth client secret", re.compile(r"\bGOCSPX-[0-9A-Za-z_-]{20,}")),
+    ("sendgrid key",           re.compile(r"\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{30,}")),
+    ("npm token",              re.compile(r"\bnpm_[0-9A-Za-z]{36}")),
+    ("linear key",             re.compile(r"\blin_(?:api|oauth)_[0-9A-Za-z]{32,}")),
+    ("notion token",           re.compile(r"\b(?:secret|ntn)_[0-9A-Za-z]{40,}")),
+    ("hubspot private app token",
+     re.compile(r"\bpat-(?:na|eu)[0-9]-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")),
+    ("trigger.dev key",        re.compile(r"\btr_(?:dev|prod|stg|pat)_[0-9A-Za-z]{20,}")),
+    ("stripe restricted test key", re.compile(r"\brk_test_[0-9A-Za-z]{20,}")),
+    ("stripe webhook secret",  re.compile(r"\bwhsec_[0-9A-Za-z]{24,}")),
+    ("slack webhook url",
+     re.compile(r"\bhttps://hooks\.slack\.com/services/T[0-9A-Za-z]{8,}/B[0-9A-Za-z]{8,}/[0-9A-Za-z]{24,}")),
+    ("discord webhook url",
+     re.compile(r"\bhttps://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[0-9A-Za-z_-]{30,}")),
 ]
 
 # ── VALUE layer ──────────────────────────────────────────────────────────────

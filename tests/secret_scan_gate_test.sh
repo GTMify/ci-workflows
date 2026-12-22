@@ -387,6 +387,105 @@ stage_file "$d" "vendor/acme-docs/env2.md" 'TRIGGER_SECRET_KEY="tr_preview_12345
 check "numeric_placeholder_value" pass "$d" "1 of 1 path(s) checked"
 
 echo
+echo "== GTM-12787: fixed-prefix vendor shapes, each with a near miss =="
+
+# Every value here is SYNTHETIC and assembled at runtime: the prefix is written
+# in two quoted halves and the body is a filler repeated to the shape's length,
+# so no line of this file holds a full match and no value is a working
+# credential to anything. The filler avoids every PLACEHOLDER term (no "FAKE",
+# "sample", "xxxx", "1234567890"), because a placeholder line is skipped by the
+# gate and would make a positive case pass for the wrong reason.
+#
+# fill <unit> <length>: <unit> repeated and cut to exactly <length> characters.
+fill() {
+  local s=""
+  while [ "${#s}" -lt "$2" ]; do s="$s$1"; done
+  printf '%s' "${s:0:$2}"
+}
+ALNUM="SyNtHeTiC0q"
+URLSAFE="SyN-tH_eTiC0"
+UUID="0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+# shape_case <name> <expect> <label or empty> <value>: stage one file holding
+# <value> on a lowercase-named line, so the generic uppercase assignment
+# detector cannot be the one that fires, and run the gate.
+shape_case() {
+  local d want="$3"
+  d="$(new_repo)"
+  stage_file "$d" "src/shape.txt" "value: $4"
+  [ "$2" = "pass" ] && want="1 of 1 path(s) checked"
+  check "$1" "$2" "$d" "$want"
+}
+
+shape_case "google_api_key"              fail "google api key" "AI""za$(fill "$URLSAFE" 35)"
+shape_case "google_api_key_too_short"    pass "" "AI""za$(fill "$URLSAFE" 34)"
+shape_case "google_oauth_secret"         fail "google oauth client secret" "GOC""SPX-$(fill "$URLSAFE" 28)"
+shape_case "google_oauth_secret_short"   pass "" "GOC""SPX-$(fill "$URLSAFE" 19)"
+shape_case "sendgrid_key"                fail "sendgrid key" "SG"".$(fill "$URLSAFE" 22).$(fill "$URLSAFE" 43)"
+shape_case "sendgrid_key_short_tail"     pass "" "SG"".$(fill "$URLSAFE" 22).$(fill "$URLSAFE" 29)"
+shape_case "npm_token"                   fail "npm token" "npm""_$(fill "$ALNUM" 36)"
+shape_case "npm_token_too_short"         pass "" "npm""_$(fill "$ALNUM" 35)"
+shape_case "linear_api_key"              fail "linear key" "lin_""api_$(fill "$ALNUM" 40)"
+shape_case "linear_oauth_token"          fail "linear key" "lin_""oauth_$(fill "$ALNUM" 32)"
+shape_case "linear_wrong_prefix"         pass "" "lin_""key_$(fill "$ALNUM" 40)"
+shape_case "notion_ntn_token"            fail "notion token" "ntn""_$(fill "$ALNUM" 46)"
+shape_case "notion_secret_token"         fail "notion token" "sec""ret_$(fill "$ALNUM" 43)"
+shape_case "notion_token_too_short"      pass "" "ntn""_$(fill "$ALNUM" 39)"
+shape_case "hubspot_pat"                 fail "hubspot private app token" "pat""-na1-$UUID"
+shape_case "hubspot_pat_wrong_region"    pass "" "pat""-us1-$UUID"
+shape_case "trigger_dev_key"             fail "trigger.dev key" "tr_""prod_$(fill "$ALNUM" 24)"
+shape_case "trigger_dev_key_too_short"   pass "" "tr_""dev_$(fill "$ALNUM" 19)"
+shape_case "stripe_restricted_test_key"  fail "stripe restricted test key" "rk_""test_$(fill "$ALNUM" 24)"
+shape_case "stripe_restricted_test_short" pass "" "rk_""test_$(fill "$ALNUM" 19)"
+shape_case "stripe_webhook_secret"       fail "stripe webhook secret" "wh""sec_$(fill "$ALNUM" 32)"
+shape_case "stripe_webhook_secret_short" pass "" "wh""sec_$(fill "$ALNUM" 23)"
+shape_case "slack_webhook_url"           fail "slack webhook url" "https://hooks.slack"".com/services/T$(fill "$ALNUM" 10)/B$(fill "$ALNUM" 10)/$(fill "$ALNUM" 24)"
+shape_case "slack_webhook_no_secret"     pass "" "https://hooks.slack"".com/services/T$(fill "$ALNUM" 10)/B$(fill "$ALNUM" 10)/"
+shape_case "discord_webhook_url"         fail "discord webhook url" "https://canary.discord""app.com/api/webhooks/112233445566778899/$(fill "$URLSAFE" 68)"
+shape_case "discord_webhook_short"       pass "" "https://discord"".com/api/webhooks/112233445566778899/$(fill "$URLSAFE" 29)"
+
+echo
+echo "== GTM-12787: redactor-only classes are NOT gate patterns, all MUST PASS =="
+
+# These four shapes match ordinary code and docs, so they live in the transcript
+# redactor only. Pinned here so a later widening of the gate is a visible choice.
+shape_case "redactor_only_auth_header"   pass "" "curl -H 'Cookie: session=$(fill "$ALNUM" 32)'"
+shape_case "redactor_only_bearer_value"  pass "" "Authorization: Bearer $(fill "$ALNUM" 40)"
+shape_case "redactor_only_url_userinfo"  pass "" "postgres://appuser:$(fill "$ALNUM" 16)@db.internal:5432/app"
+shape_case "redactor_only_lowercase_assignment" pass "" "api_key = \"$(fill "$ALNUM" 32)\""
+
+echo
+echo "== GTM-12787: no gate pattern matches a redaction marker =="
+
+# The transcript redactor vendors this exact list and re-runs it over its own
+# output, so a pattern that matched a marker would fail every redacted file
+# closed. The PATTERNS block is lifted out of the gate source and compiled as is,
+# and its size is asserted so a later edit cannot shrink what this covers.
+marker_out="$(python3 - "$GATE" <<'PY' 2>&1
+import re, sys
+src = open(sys.argv[1]).read()
+start = src.index("\nPATTERNS = [")
+end = src.index("\n]\n", start)
+ns = {"re": re}
+exec(src[start:end + 2], ns)
+pats = ns["PATTERNS"]
+markers = ["[REDACTED:x]", "<<REDACTED>>", "Authorization: [REDACTED:auth header]"]
+hits = [(label, m) for label, rx in pats for m in markers if rx.search(m)]
+print("patterns={} markers={} hits={}".format(len(pats), len(markers), len(hits)))
+for label, m in hits:
+    print("  hit: {} on {}".format(label, m))
+sys.exit(0 if len(pats) == 28 and not hits else 1)
+PY
+)" && marker_rc=0 || marker_rc=$?
+if [ "$marker_rc" -eq 0 ]; then
+  printf '  ok    %-42s %s\n' "no_pattern_matches_a_marker" "$marker_out"
+  pass_count=$((pass_count + 1))
+else
+  printf '  FAIL  %-42s %s\n' "no_pattern_matches_a_marker" "$marker_out"
+  fail_count=$((fail_count + 1))
+fi
+
+echo
 echo "== a clean commit passes, which is the whole point of the counterweight =="
 
 d="$(new_repo)"
