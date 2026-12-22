@@ -445,6 +445,29 @@ shape_case "discord_webhook_url"         fail "discord webhook url" "https://can
 shape_case "discord_webhook_short"       pass "" "https://discord"".com/api/webhooks/112233445566778899/$(fill "$URLSAFE" 29)"
 
 echo
+echo "== GTM-12799: a word character glued before the prefix is NOT a hit, all MUST PASS =="
+
+# Each of the twelve patterns above opens with a \b anchor followed by a word
+# character, and that anchor is all that stops a short prefix matching inside a
+# longer identifier, such as the notion token's secret_ inside client_secret_.
+# Each case below is that pattern's own positive value from the block above with
+# one word character glued directly in front, built at runtime from split
+# pieces like the positives. A pass means the gate read the line and none of its
+# 28 patterns flagged it; deleting one pattern's \b turns that pattern's case red.
+shape_case "google_api_key_glued_prefix"             pass "" "xAI""za$(fill "$URLSAFE" 35)"
+shape_case "google_oauth_client_secret_glued_prefix" pass "" "xGOC""SPX-$(fill "$URLSAFE" 28)"
+shape_case "sendgrid_key_glued_prefix"               pass "" "xSG"".$(fill "$URLSAFE" 22).$(fill "$URLSAFE" 43)"
+shape_case "npm_token_glued_prefix"                  pass "" "pnpm""_$(fill "$ALNUM" 36)"
+shape_case "linear_key_glued_prefix"                 pass "" "xlin_""api_$(fill "$ALNUM" 40)"
+shape_case "notion_token_glued_prefix"               pass "" "client_sec""ret_$(fill "$ALNUM" 43)"
+shape_case "hubspot_private_app_token_glued_prefix"  pass "" "xpat""-na1-$UUID"
+shape_case "trigger_dev_key_glued_prefix"            pass "" "xtr_""prod_$(fill "$ALNUM" 24)"
+shape_case "stripe_restricted_test_key_glued_prefix" pass "" "xrk_""test_$(fill "$ALNUM" 24)"
+shape_case "stripe_webhook_secret_glued_prefix"      pass "" "xwh""sec_$(fill "$ALNUM" 32)"
+shape_case "slack_webhook_url_glued_prefix"          pass "" "xhttps://hooks.slack"".com/services/T$(fill "$ALNUM" 10)/B$(fill "$ALNUM" 10)/$(fill "$ALNUM" 24)"
+shape_case "discord_webhook_url_glued_prefix"        pass "" "xhttps://canary.discord""app.com/api/webhooks/112233445566778899/$(fill "$URLSAFE" 68)"
+
+echo
 echo "== GTM-12787: redactor-only classes are NOT gate patterns, all MUST PASS =="
 
 # These four shapes match ordinary code and docs, so they live in the transcript
