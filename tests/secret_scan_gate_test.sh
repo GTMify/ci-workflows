@@ -31,7 +31,8 @@ GATE="$HERE/../scripts/secret_scan_gate.sh"
 
 # Shapes only. AKIA plus sixteen uppercase alphanumerics is the AWS access key id
 # shape; "SYNTHETIC" is deliberately in the middle so nobody mistakes it for one.
-FAKE_AWS="AKIAZZZZSYNTHETIC999"
+# Split so that no line of this file holds the whole shape (GTM-12302).
+FAKE_AWS="AK""IAZZZZSYNTHETIC999"
 
 pass_count=0
 fail_count=0
@@ -507,6 +508,214 @@ else
   printf '  FAIL  %-42s %s\n' "no_pattern_matches_a_marker" "$marker_out"
   fail_count=$((fail_count + 1))
 fi
+
+echo
+echo "== GTM-12302: a skip reason covers one match, never the rest of its line =="
+
+# Every key is built at run time from split parts, like the shape cases above,
+# and no filler holds a PLACEHOLDER term. line_case stages one file holding the
+# line and asserts the detector that must fire, or a read-and-clean pass.
+line_case() {
+  local d want="$3"
+  d="$(new_repo)"
+  stage_file "$d" "src/line.txt" "$4"
+  [ "$2" = "pass" ] && want="1 of 1 path(s) checked"
+  check "$1" "$2" "$d" "$want"
+}
+AWS_KEY="AK""IA$(fill "Q7ZK2W" 16)"
+NPM_KEY="npm""_$(fill "$ALNUM" 36)"
+RESEND_KEY="re""_$(fill "$ALNUM" 24)"
+STRIPE_TEST_KEY="sk_""test_$(fill "$ALNUM" 24)"
+
+# The rows of the ticket's table, in its order.
+line_case "line_key_alone"                    fail "aws access key id" "value: $AWS_KEY"
+line_case "line_key_then_for_example"         fail "aws access key id" "value: $AWS_KEY for example"
+line_case "line_three_dots_then_key"          fail "aws access key id" "value: ... $AWS_KEY"
+line_case "line_placeholder_in_variable_name" fail "secret-shaped assignment" "YOUR_API""_KEY=$(fill "$ALNUM" 24)"
+line_case "line_key_beside_presigned_mention" fail "npm token" "X-Amz-Signature: see docs, value: $NPM_KEY"
+line_case "line_key_beside_json_id"           fail "npm token" "{\"id\": \"abc123\", \"value\": \"$NPM_KEY\"}"
+line_case "line_placeholder_value"            pass "" "API_SERVICE_KEY=replace-with-at-least-32-random-characters"
+
+# Two matches of ONE detector: the first is a placeholder, the second is not.
+line_case "line_two_keys_first_placeholder"   fail "npm token" "npm""_EXAMPLE$(fill "$ALNUM" 29) $NPM_KEY"
+# The ignored value is itself the name of the next assignment, so the look at
+# the rest of the line has to start inside the ignored match.
+line_case "line_placeholder_value_names_next" fail "secret-shaped assignment" "FIRST_API""_KEY=SOME_PLACEHOLDER_LONG_API""_TOKEN=$(fill "$ALNUM" 24)"
+
+# Each narrower exemption still holds for its own match, and only for that one.
+line_case "line_presigned_aws_key_exempt"     pass "" "https://bucket.invalid/o?X-Amz-Credential=$AWS_KEY%2F20260101"
+line_case "line_sample_key_beside_real_shape" fail "stripe test secret key" "$STRIPE_DOC_KEY $STRIPE_TEST_KEY"
+line_case "line_resend_key_beside_json_id"    fail "resend key" "{\"id\": \"$RESEND_KEY\", \"value\": \"$RESEND_KEY\"}"
+line_case "line_resend_shape_inside_json_id"  pass "" "{\"object\": \"refund\", \"id\": \"$RESEND_KEY\"}"
+line_case "line_other_key_inside_json_id"     fail "npm token" "{\"id\": \"$NPM_KEY\"}"
+
+echo
+echo "== GTM-12302: a path the scan cannot open fails it, in every mode =="
+
+# check_modes <name> <expect> <setup fn> <read> <total> <fragment...>
+# runs one scenario in staged, diff and audit mode. <setup fn> gets the repo and
+# stages the change; for diff and audit the change is then committed. It may set
+# BASE_REF (default: the baseline commit) and AUDIT_EXTRA, the tracked files that
+# only audit sees (default: 1, src/keep.js). The fragments must all appear in the
+# output, in order, with @R and @T replaced by the mode's read and total counts.
+# A refusal must also end with its one Coverage line.
+check_modes() {
+  local name="$1" expect="$2" setup="$3" read_n="$4" total_n="$5" mode
+  shift 5
+  for mode in staged diff audit; do
+    mode_case "${name}_${mode}" "$expect" "$setup" "$read_n" "$total_n" "$mode" "$@"
+  done
+}
+
+mode_case() {
+  local name="$1" expect="$2" setup="$3" r="$4" t="$5" mode="$6" d out rc=0 got rest frag why=""
+  shift 6
+  d="$(new_repo)"
+  BASE_REF="$(git -C "$d" rev-parse HEAD)"
+  AUDIT_EXTRA=1
+  "$setup" "$d"
+  if [ "$mode" != "staged" ]; then
+    git -C "$d" commit -qm change >/dev/null 2>&1
+  fi
+  case "$mode" in
+    staged) out="$(cd "$d" && bash "$GATE" --staged 2>&1)" || rc=$? ;;
+    diff)   out="$(cd "$d" && bash "$GATE" --base "$BASE_REF" 2>&1)" || rc=$? ;;
+    audit)  out="$(cd "$d" && bash "$GATE" --audit 2>&1)" || rc=$?
+            r=$((r + AUDIT_EXTRA)); t=$((t + AUDIT_EXTRA)) ;;
+  esac
+  rm -rf "$d"
+  got="pass"
+  [ "$rc" -ne 0 ] && got="fail"
+  [ "$got" = "$expect" ] || why="expected $expect got $got"
+  rest="$out"
+  for frag in "$@"; do
+    frag="${frag//@R/$r}"
+    frag="${frag//@T/$t}"
+    case "$rest" in
+      *"$frag"*) rest="${rest#*"$frag"}" ;;
+      *) [ -n "$why" ] || why="missing or out of order: $frag" ;;
+    esac
+  done
+  case "$out" in
+    *WARNING*) [ -n "$why" ] || why="checked plus skipped does not equal the total" ;;
+  esac
+  if [ "$expect" = "fail" ] && [ -z "$why" ]; then
+    [ "$(printf '%s\n' "$out" | grep -c 'Coverage:')" -eq 1 ] || why="Coverage is not printed exactly once"
+    case "$(printf '%s\n' "$out" | tail -n 1)" in
+      "   Coverage: $r of $t path(s) in scope were read.") ;;
+      *) why="the last line is not Coverage: $r of $t" ;;
+    esac
+  fi
+  if [ -n "$why" ]; then
+    printf '  FAIL  %-42s %s\n' "$name" "$why"
+    printf '%s\n' "$out" | sed 's/^/          /'
+    fail_count=$((fail_count + 1))
+    return
+  fi
+  printf '  ok    %-42s expected %-4s got %s\n' "$name" "$expect" "$got"
+  pass_count=$((pass_count + 1))
+}
+
+# unreadable_block <printed path>: the exact message for one unreadable path.
+unreadable_block() {
+  printf '>> SECRET SCAN FAILED. 1 path(s) could not be read, so the scan is incomplete.\n   could not read: %s\n   Coverage: ' "$1"
+}
+
+ACCENTED="src/caf$(printf '\303\251').js"
+setup_accented() { stage_file "$1" "$ACCENTED" "value: $AWS_KEY"; }
+check_modes "accented_name_is_read" fail setup_accented 1 1 "   $ACCENTED:1  aws access key id"
+
+# The same name where neither the locale nor Python's output is UTF-8.
+LC_ALL=C PYTHONCOERCECLOCALE=0 PYTHONUTF8=0 PYTHONIOENCODING=ascii \
+  check_modes "accented_name_ascii_locale" fail setup_accented 1 1 "   $ACCENTED:1  aws access key id"
+
+# Git still quotes a name holding a quote mark. It fails whatever its type or
+# folder, so neither the .png rule nor the node_modules rule may absorb it.
+setup_quoted() { stage_file "$1" 'src/quo"te.js' "ordinary work"; }
+check_modes "quoted_name_fails" fail setup_quoted 0 1 "$(unreadable_block '"src/quo\"te.js"')"
+setup_quoted_png() { stage_file "$1" 'src/quo"te.png' "not really a png"; }
+check_modes "quoted_png_fails" fail setup_quoted_png 0 1 "$(unreadable_block '"src/quo\"te.png"')"
+setup_quoted_dep() { stage_file "$1" 'node_modules/quo"te.js' "ordinary work"; }
+check_modes "quoted_node_modules_fails" fail setup_quoted_dep 0 1 "$(unreadable_block '"node_modules/quo\"te.js"')"
+
+# ...unless the allowlist holds the exact printed form.
+setup_quoted_allowed() {
+  commit_file "$1" ".secret-scan-allow" '"src/quo\"te.js"  # reviewed'
+  BASE_REF="$(git -C "$1" rev-parse HEAD)"
+  AUDIT_EXTRA=2
+  stage_file "$1" 'src/quo"te.js' "ordinary work"
+}
+check_modes "quoted_name_allowlisted" pass setup_quoted_allowed 0 1 "@R of @T path(s) checked" "skipped: 1 allowlisted in .secret-scan-allow"
+
+# Two unreadable paths: the count and one line for each.
+setup_two_quoted() { setup_quoted "$1"; setup_quoted_png "$1"; }
+check_modes "two_unreadable_paths" fail setup_two_quoted 0 2 \
+  '>> SECRET SCAN FAILED. 2 path(s) could not be read, so the scan is incomplete.
+   could not read: "src/quo\"te.js"
+   could not read: "src/quo\"te.png"
+   Coverage: '
+
+# A finding and an unreadable path: today's findings block first, then the
+# unreadable block, then the one Coverage line.
+setup_both() { setup_quoted "$1"; stage_file "$1" "src/leak.js" "value: $AWS_KEY"; }
+check_modes "finding_and_unreadable" fail setup_both 1 2 \
+  ">> SECRET SCAN FAILED. A live credential would become tracked content." \
+  "   src/leak.js:1  aws access key id" \
+  "git commit --no-verify" \
+  "$(unreadable_block '"src/quo\"te.js"')"
+
+# A name that is not valid UTF-8, put straight into the index because macOS
+# refuses to create one on disk. In staged mode its content IS readable there,
+# so it is the name alone that fails.
+setup_not_utf8() {
+  local oid
+  oid="$(printf 'ordinary work\n' | git -C "$1" hash-object -w --stdin)"
+  printf '100644 %s 0\tsrc/bad\377name.js\n' "$oid" | git -C "$1" update-index --index-info
+}
+check_modes "name_not_utf8_fails" fail setup_not_utf8 0 1 "$(unreadable_block 'src/bad\xffname.js')"
+
+# Names that used to slip through: one made only of a space, and one git reads
+# as "stage 0 of src/keep.js" when it is asked for ":<path>".
+setup_space_name() { stage_file "$1" " " "value: $AWS_KEY"; }
+check_modes "space_only_name_is_read" fail setup_space_name 1 1 "    :1  aws access key id"
+setup_stage_like_name() { stage_file "$1" "0:src/keep.js" "value: $AWS_KEY"; }
+check_modes "stage_like_name_is_read" fail setup_stage_like_name 1 1 "   0:src/keep.js:1  aws access key id"
+
+# A tracked file deleted on disk but not in git.
+d="$(new_repo)"
+commit_file "$d" "src/gone.js" "ordinary work"
+rm -f "$d/src/gone.js"
+run_check "audit_deleted_on_disk_fails" fail "$d" "   could not read: src/gone.js" --audit
+
+# The three kinds that must NOT fail.
+setup_empty() { : > "$1/src/empty.txt"; git -C "$1" add -A >/dev/null 2>&1; }
+check_modes "empty_file_is_a_named_skip" pass setup_empty 0 1 "@R of @T path(s) checked" "skipped: 1 no readable content"
+
+setup_dangling() { ln -s no-such-target "$1/src/link"; git -C "$1" add -A >/dev/null 2>&1; }
+check_modes "symlink_to_missing_target" pass setup_dangling 1 1 "@R of @T path(s) checked"
+# The link text is what git stores, so a key in it is a finding...
+setup_link_key() { ln -s "$AWS_KEY" "$1/src/link"; git -C "$1" add -A >/dev/null 2>&1; }
+check_modes "symlink_text_is_scanned" fail setup_link_key 1 1 "   src/link:1  aws access key id"
+# ...and a key in the file it points at is not this path's content.
+setup_link_followed() {
+  printf 'value: %s\n' "$AWS_KEY" > "$1/.git/outside.txt"
+  ln -s ../.git/outside.txt "$1/src/link"
+  git -C "$1" add -A >/dev/null 2>&1
+}
+check_modes "symlink_is_not_followed" pass setup_link_followed 1 1 "@R of @T path(s) checked"
+
+# A submodule entry naming a commit that IS in the local repository, where a
+# plain read of it succeeds, and one naming a commit that is not.
+setup_submodule() {
+  mkdir -p "$1/sub"
+  git -C "$1" update-index --add --cacheinfo "160000,$(git -C "$1" rev-parse HEAD),sub"
+}
+check_modes "submodule_is_a_named_skip" pass setup_submodule 0 1 "@R of @T path(s) checked" "skipped: 1 submodule"
+setup_submodule_absent() {
+  mkdir -p "$1/sub"
+  git -C "$1" update-index --add --cacheinfo "160000,$(fill 0a1b2c3d 40),sub"
+}
+check_modes "submodule_commit_not_local" pass setup_submodule_absent 0 1 "@R of @T path(s) checked" "skipped: 1 submodule"
 
 echo
 echo "== a clean commit passes, which is the whole point of the counterweight =="
