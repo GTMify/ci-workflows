@@ -495,17 +495,31 @@ def value_start(m):
     variable name before that can hold neither."""
     return m.start() + re.search(r"[:=]", m.group(0)).end()
 
+CREDENTIAL_NAME = "X-Amz-Credential"
+# What may stand between the name and its value: "=", or a colon with optional
+# spaces and an optional quote on each side, as in JSON.
+CREDENTIAL_SEPARATOR = re.compile(r"""=|["']? *: *["']?""")
+
+def starts_credential_value(m, line):
+    """True when the match starts exactly where an X-Amz-Credential value starts:
+    nothing but one separator lies between it and the nearest name before it."""
+    name = line.rfind(CREDENTIAL_NAME, 0, m.start())
+    return name >= 0 and bool(
+        CREDENTIAL_SEPARATOR.fullmatch(line, name + len(CREDENTIAL_NAME), m.start()))
+
 def is_ignored(label, m, line, id_spans):
     # A placeholder word inside the match. For an assignment it must be in the
     # value: YOUR_ or FAKE_ in the variable name says nothing about the value.
     text = m.string[value_start(m):m.end()] if label == ASSIGNMENT else m.group(0)
     if PLACEHOLDER.search(text):
         return True
-    # An AWS key inside X-Amz-Credential is a presigned-URL credential: STS
-    # temporary, scoped to one object, and already expired by the time it is
-    # committed. Found in tracked bank-statement exports, where blocking
-    # would be noise rather than protection.
-    if label == "aws access key id" and ("X-Amz-Credential" in line or "X-Amz-Signature" in line):
+    # A signed link names its key id at the very start of the X-Amz-Credential
+    # value, and carries a signature rather than the secret key. Only a key id at
+    # that exact position is ignored (GTM-12351). The kind of id is no excuse: an
+    # ASIA id is temporary, but an AKIA id is long-lived. So a key later in the
+    # value or elsewhere on the line is reported, and X-Amz-Signature alone
+    # excuses nothing.
+    if label == "aws access key id" and starts_credential_value(m, line):
         return True
     # A vendor's own published sample key, matched as an exact literal.
     if any(s in m.group(0) for s in KNOWN_PUBLIC_SAMPLES):
