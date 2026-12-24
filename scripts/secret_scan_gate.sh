@@ -102,23 +102,27 @@ command -v python3 >/dev/null 2>&1 || { echo ">> secret scan skipped: no python3
 #
 # --name-only prints a rename's DESTINATION path only, never its source, so
 # ALL_PATHS and PATHS stay directly comparable and the counts add up.
+#
+# core.quotePath=false, on every command that lists paths (GTM-12302): by default
+# git prints a name holding an accented letter in quotes with the letter escaped,
+# which is not a name anything can open, so such a file was never read.
 case "$MODE" in
   staged)
-    ALL_PATHS=$(git diff --cached --name-only)
-    PATHS=$(git diff --cached --name-only --diff-filter=ACMRT)
+    ALL_PATHS=$(git -c core.quotePath=false diff --cached --name-only)
+    PATHS=$(git -c core.quotePath=false diff --cached --name-only --diff-filter=ACMRT)
     ;;
   audit)
-    ALL_PATHS=$(git ls-files)
+    ALL_PATHS=$(git -c core.quotePath=false ls-files)
     PATHS="$ALL_PATHS"
     ;;
   diff)
     if [ -z "$BASE" ]; then
       BASE=$(git symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null || echo "origin/main")
     fi
-    if ALL_PATHS=$(git diff --name-only "$BASE"...HEAD 2>/dev/null); then
-      PATHS=$(git diff --name-only --diff-filter=ACMRT "$BASE"...HEAD 2>/dev/null)
+    if ALL_PATHS=$(git -c core.quotePath=false diff --name-only "$BASE"...HEAD 2>/dev/null); then
+      PATHS=$(git -c core.quotePath=false diff --name-only --diff-filter=ACMRT "$BASE"...HEAD 2>/dev/null)
     else
-      ALL_PATHS=$(git ls-files)
+      ALL_PATHS=$(git -c core.quotePath=false ls-files)
       PATHS="$ALL_PATHS"
     fi
     ;;
@@ -163,10 +167,23 @@ SSG_BASE="$BASE"
 export SSG_LIST SSG_MODE="$MODE" SSG_TOTAL SSG_BASE
 
 python3 - <<'PY'
-import os, re, subprocess, sys, pathlib
+import bisect, os, re, stat, subprocess, sys, pathlib
+
+# A path is bytes to git. Names are decoded as UTF-8 here whatever the locale says,
+# with surrogateescape so that one which is not valid UTF-8 survives to be reported
+# instead of crashing the scan, and encoded back with path_bytes() to be opened.
+def path_text(raw):
+    return raw.decode("utf-8", "surrogateescape")
+
+def path_bytes(p):
+    return p.encode("utf-8", "surrogateescape")
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 mode = os.environ.get("SSG_MODE", "staged")
-paths = [p for p in pathlib.Path(os.environ["SSG_LIST"]).read_text().split("\n") if p.strip()]
+# Only the empty string is dropped: a name made of spaces is still a path.
+paths = [p for p in path_text(pathlib.Path(os.environ["SSG_LIST"]).read_bytes()).split("\n") if p]
 
 # ── ALLOWLIST ────────────────────────────────────────────────────────────────
 # sops-encrypted files hold ciphertext by design; scanning them is pure noise.
@@ -415,16 +432,104 @@ def load_env_values():
 
 env_vals = load_env_values()
 
-def content_of(path):
-    if mode == "staged":
-        r = subprocess.run(["git", "show", ":" + path], capture_output=True)
-        return r.stdout if r.returncode == 0 else b""
+# ── A PATH THAT CANNOT BE OPENED IS NOT A SKIP (GTM-12302) ───────────────────
+# content_of() used to return empty bytes both for an empty file and for one it
+# could not open, so the second passed as "no readable content". It now returns
+# None when the path could not be read, and any such path fails the scan. Three
+# kinds of path are not failures: an empty file (a named skip), a symlink (read as
+# its link text, which is what git stores) and a submodule (a named skip).
+def submodule_paths():
+    """The submodules, as git prints their names. Decided by the git mode 160000
+    alone: in the index for --staged and --audit, at HEAD for a diff run. Never
+    inferred from a failed read or a folder, since reading a submodule's entry
+    SUCCEEDS when its commit happens to be in the local repository."""
+    listing = {"staged": ["ls-files", "-s", "--full-name", ":/"],
+               "audit": ["ls-files", "-s"]}.get(mode, ["ls-tree", "-r", "--full-tree", "HEAD"])
+    r = subprocess.run(["git", "-c", "core.quotePath=false"] + listing, capture_output=True)
+    if r.returncode != 0:
+        return set()    # a submodule is then unreadable, which fails closed
+    return {path_text(line.split(b"\t", 1)[1]) for line in r.stdout.split(b"\n")
+            if line.startswith(b"160000 ") and b"\t" in line}
+
+submodules = submodule_paths()
+
+def name_is_unreadable(p):
+    """True for a name git still quotes even with core.quotePath=false (it holds a
+    quote mark, a backslash or a control character; an unquoted name never starts
+    with a quote mark) and for a name that is not valid UTF-8."""
+    if p.startswith('"'):
+        return True
     try:
-        return pathlib.Path(path).read_bytes()
-    except Exception:
-        return b""
+        p.encode("utf-8")
+    except UnicodeEncodeError:
+        return True
+    return False
+
+def content_of(path):
+    """The bytes git stores or would store for `path`; None if it cannot be read."""
+    name = path_bytes(path)
+    if mode == "staged":
+        # ":0:" names the stage, so a path that itself starts "0:" is not misread
+        # as a stage number. For a symlink the blob is already its link text.
+        r = subprocess.run([b"git", b"cat-file", b"blob", b":0:" + name], capture_output=True)
+        return r.stdout if r.returncode == 0 else None
+    try:
+        kind = os.lstat(name).st_mode
+        if stat.S_ISLNK(kind):
+            return os.readlink(name)
+        if not stat.S_ISREG(kind):
+            return None
+        with open(name, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+# ── WHEN A MATCH IS IGNORED (GTM-12302) ──────────────────────────────────────
+# Each reason applies to ONE detector match, never to its whole line. All four used
+# to skip the line, so a real key passed whenever its line also held three dots, the
+# word "example", a presigned-URL parameter or a JSON "id" field.
+ASSIGNMENT = "secret-shaped assignment"
+
+def value_start(m):
+    """Where an assignment match's value begins: after its first ":" or "=". The
+    variable name before that can hold neither."""
+    return m.start() + re.search(r"[:=]", m.group(0)).end()
+
+def is_ignored(label, m, line, id_spans):
+    # A placeholder word inside the match. For an assignment it must be in the
+    # value: YOUR_ or FAKE_ in the variable name says nothing about the value.
+    text = m.string[value_start(m):m.end()] if label == ASSIGNMENT else m.group(0)
+    if PLACEHOLDER.search(text):
+        return True
+    # An AWS key inside X-Amz-Credential is a presigned-URL credential: STS
+    # temporary, scoped to one object, and already expired by the time it is
+    # committed. Found in tracked bank-statement exports, where blocking
+    # would be noise rather than protection.
+    if label == "aws access key id" and ("X-Amz-Credential" in line or "X-Amz-Signature" in line):
+        return True
+    # A vendor's own published sample key, matched as an exact literal.
+    if any(s in m.group(0) for s in KNOWN_PUBLIC_SAMPLES):
+        return True
+    # A JSON object id, which collides with the Resend prefix re_.
+    if label == "resend key":
+        i = bisect.bisect_right(id_spans, (m.start(), len(line))) - 1
+        if i >= 0 and m.end() <= id_spans[i][1]:
+            return True
+    return False
+
+def fires(label, rx, line, id_spans):
+    """True when any match of this detector on the line is not ignored. After an
+    ignored match the search resumes INSIDE it, so a key that starts there is
+    looked at too."""
+    m = rx.search(line)
+    while m:
+        if not is_ignored(label, m, line, id_spans):
+            return True
+        m = rx.search(line, value_start(m) if label == ASSIGNMENT else m.start() + 1)
+    return False
 
 findings = []
+unreadable = []
 checked = 0
 
 # Every path that is not read is counted under a REASON. The gate's whole failure
@@ -441,6 +546,10 @@ for p in paths:
     if p in allow:
         skipped("allowlisted in .secret-scan-allow")
         continue
+    # Before the type and folder rules, which cannot be trusted on such a name.
+    if name_is_unreadable(p):
+        unreadable.append(p)
+        continue
     if p.endswith(SKIP_SUFFIX):
         skipped("encrypted or binary file type")
         continue
@@ -450,7 +559,13 @@ for p in paths:
     if vendor_is_dependencies and in_dir(p, "vendor/"):
         skipped("vendored dependencies")
         continue
+    if p in submodules:
+        skipped("submodule")
+        continue
     blob = content_of(p)
+    if blob is None:
+        unreadable.append(p)
+        continue
     if not blob:
         skipped("no readable content")
         continue
@@ -469,22 +584,9 @@ for p in paths:
 
     # PATTERN layer.
     for i, line in enumerate(lines, 1):
-        if PLACEHOLDER.search(line):
-            continue
-        # An AWS key inside X-Amz-Credential is a presigned-URL credential: STS
-        # temporary, scoped to one object, and already expired by the time it is
-        # committed. Found in tracked bank-statement exports, where blocking
-        # would be noise rather than protection.
-        if "X-Amz-Credential" in line or "X-Amz-Signature" in line:
-            continue
-        # A vendor's own published sample key, matched as an exact literal.
-        if any(s in line for s in KNOWN_PUBLIC_SAMPLES):
-            continue
-        # A JSON object id, which collides with credential prefixes such as re_.
-        if JSON_ID_VALUE.search(line):
-            continue
+        id_spans = [m.span() for m in JSON_ID_VALUE.finditer(line)]
         for label, rx in PATTERNS:
-            if rx.search(line):
+            if fires(label, rx, line, id_spans):
                 findings.append((p, i, label))
                 break
 
@@ -512,6 +614,16 @@ if uniq:
     print("")
     if not env_vals:
         print("   NOTE: no local env file found, so only the pattern layer ran.")
+
+# Programs in other repositories read a line shaped like "   path:12  label" as a
+# found credential, so the form of this block is fixed (GTM-12302).
+if unreadable:
+    print(">> SECRET SCAN FAILED. {} path(s) could not be read, so the scan is incomplete.".format(
+        len(unreadable)))
+    for p in unreadable:
+        print("   could not read: {}".format(path_bytes(p).decode("utf-8", "backslashreplace")))
+
+if uniq or unreadable:
     # A refusal states its coverage for the same reason a pass does: knowing the
     # gate found something says nothing about how much of the commit it read.
     print("   Coverage: {} of {} path(s) in scope were read.".format(
