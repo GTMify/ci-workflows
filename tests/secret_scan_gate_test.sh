@@ -549,6 +549,24 @@ line_case "line_resend_key_beside_json_id"    fail "resend key" "{\"id\": \"$RES
 line_case "line_resend_shape_inside_json_id"  pass "" "{\"object\": \"refund\", \"id\": \"$RESEND_KEY\"}"
 line_case "line_other_key_inside_json_id"     fail "npm token" "{\"id\": \"$NPM_KEY\"}"
 
+# GTM-12351: an AWS key id is ignored only where the X-Amz-Credential value
+# starts. The `=` form is line_presigned_aws_key_exempt above. In the "later"
+# cases the key follows a "/": the detector never matches right after %2F, so a
+# case written that way could not fail.
+AWS_KEY_2="AS""IA$(fill "M4VT8J" 16)"
+line_case "line_credential_json_form"         pass "" "{\"X-Amz-Credential\": \"$AWS_KEY/20260101/us-east-1/s3/aws4_request\"}"
+line_case "line_credential_bare_colon"        pass "" "X-Amz-Credential:$AWS_KEY/20260101"
+line_case "line_credential_two_links"         pass "" "https://bucket.invalid/a?X-Amz-Credential=$AWS_KEY%2F20260101 https://bucket.invalid/b?X-Amz-Credential=$AWS_KEY_2%2F20260101"
+line_case "line_credential_key_later"         fail "aws access key id" "https://bucket.invalid/o?X-Amz-Credential=team/$AWS_KEY/20260101"
+line_case "line_credential_key_later_json"    fail "aws access key id" "{\"X-Amz-Credential\": \"team/$AWS_KEY/20260101\"}"
+line_case "line_credential_second_key_later"  fail "aws access key id" "https://bucket.invalid/o?X-Amz-Credential=$AWS_KEY/$AWS_KEY_2/20260101"
+line_case "line_credential_key_before_link"   fail "aws access key id" "$AWS_KEY https://bucket.invalid/o?X-Amz-Credential=team%2F20260101"
+line_case "line_credential_key_after_link"    fail "aws access key id" "https://bucket.invalid/o?X-Amz-Credential=$AWS_KEY%2F20260101 value: $AWS_KEY_2"
+line_case "line_signature_only_key"           fail "aws access key id" "https://bucket.invalid/o?X-Amz-Signature=0a1b2c3d&k=$AWS_KEY"
+line_case "line_signature_value_key"          fail "aws access key id" "X-Amz-Signature=$AWS_KEY"
+# One separator only: an equals sign and then a quote is not the start of the value.
+line_case "line_credential_equals_quote"      fail "aws access key id" "X-Amz-Credential=\"$AWS_KEY/20260101\""
+
 echo
 echo "== GTM-12302: a path the scan cannot open fails it, in every mode =="
 
