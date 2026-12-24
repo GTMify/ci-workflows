@@ -454,7 +454,7 @@ echo "== GTM-12799: a word character glued before the prefix is NOT a hit, all M
 # Each case below is that pattern's own positive value from the block above with
 # one word character glued directly in front, built at runtime from split
 # pieces like the positives. A pass means the gate read the line and none of its
-# 28 patterns flagged it; deleting one pattern's \b turns that pattern's case red.
+# 29 patterns flagged it; deleting one pattern's \b turns that pattern's case red.
 shape_case "google_api_key_glued_prefix"             pass "" "xAI""za$(fill "$URLSAFE" 35)"
 shape_case "google_oauth_client_secret_glued_prefix" pass "" "xGOC""SPX-$(fill "$URLSAFE" 28)"
 shape_case "sendgrid_key_glued_prefix"               pass "" "xSG"".$(fill "$URLSAFE" 22).$(fill "$URLSAFE" 43)"
@@ -467,6 +467,44 @@ shape_case "stripe_restricted_test_key_glued_prefix" pass "" "xrk_""test_$(fill 
 shape_case "stripe_webhook_secret_glued_prefix"      pass "" "xwh""sec_$(fill "$ALNUM" 32)"
 shape_case "slack_webhook_url_glued_prefix"          pass "" "xhttps://hooks.slack"".com/services/T$(fill "$ALNUM" 10)/B$(fill "$ALNUM" 10)/$(fill "$ALNUM" 24)"
 shape_case "discord_webhook_url_glued_prefix"        pass "" "xhttps://canary.discord""app.com/api/webhooks/112233445566778899/$(fill "$URLSAFE" 68)"
+
+echo
+echo "== GTM-13223: Cloudflare tokens, all four documented prefixes =="
+
+# Each is a prefix, 40 characters and a checksum. Cloudflare gives the checksum's
+# length for cfast_ only, so the pattern has a floor of 40 and no upper limit.
+# Every value is built at runtime from split parts, like the shapes above.
+shape_case "cloudflare_global_key"         fail "cloudflare token" "cf""k_$(fill "$ALNUM" 40)"
+shape_case "cloudflare_user_token"         fail "cloudflare token" "cf""ut_$(fill "$ALNUM" 40)"
+shape_case "cloudflare_account_token"      fail "cloudflare token" "cf""at_$(fill "$ALNUM" 40)"
+shape_case "cloudflare_service_secret"     fail "cloudflare token" "cf""ast_$(fill "$ALNUM" 48)"
+# URLSAFE holds a "-" and a "_" well inside its first 40 characters.
+shape_case "cloudflare_punctuated_body"    fail "cloudflare token" "cf""ut_$(fill "$URLSAFE" 40)"
+shape_case "cloudflare_word_beside_it"     fail "cloudflare token" "cf""ut_$(fill "$ALNUM" 48) EXAMPLE"
+shape_case "cloudflare_too_short"          pass "" "cf""ut_$(fill "$ALNUM" 39)"
+shape_case "cloudflare_glued_prefix"       pass "" "xcf""ut_$(fill "$ALNUM" 48)"
+# Long enough to match, so only the placeholder word inside it lets it pass.
+shape_case "cloudflare_placeholder_inside" pass "" "cf""ut_$(fill "$ALNUM" 20)FAKE$(fill "$ALNUM" 24)"
+
+# A finding names the file, the line and the label, and never the value.
+CF_BODY="$(fill "$ALNUM" 48)"
+d="$(new_repo)"
+stage_file "$d" "src/shape.txt" "value: cf""ut_$CF_BODY"
+cf_out="$(cd "$d" && bash "$GATE" --staged 2>&1)" && cf_rc=0 || cf_rc=$?
+rm -rf "$d"
+cf_why=""
+[ "$cf_rc" -eq 1 ] || cf_why="expected exit 1 got $cf_rc"
+printf '%s\n' "$cf_out" | grep -qxF -- "   src/shape.txt:1  cloudflare token" || cf_why="${cf_why:-no exact finding line}"
+case "$cf_out" in
+  *"${CF_BODY:0:11}"*) cf_why="the output holds the value" ;;
+esac
+if [ -z "$cf_why" ]; then
+  printf '  ok    %-42s %s\n' "cloudflare_value_is_not_printed" "file, line and label only"
+  pass_count=$((pass_count + 1))
+else
+  printf '  FAIL  %-42s %s\n' "cloudflare_value_is_not_printed" "$cf_why"
+  fail_count=$((fail_count + 1))
+fi
 
 echo
 echo "== GTM-12787: redactor-only classes are NOT gate patterns, all MUST PASS =="
@@ -498,7 +536,7 @@ hits = [(label, m) for label, rx in pats for m in markers if rx.search(m)]
 print("patterns={} markers={} hits={}".format(len(pats), len(markers), len(hits)))
 for label, m in hits:
     print("  hit: {} on {}".format(label, m))
-sys.exit(0 if len(pats) == 28 and not hits else 1)
+sys.exit(0 if len(pats) == 29 and not hits else 1)
 PY
 )" && marker_rc=0 || marker_rc=$?
 if [ "$marker_rc" -eq 0 ]; then
