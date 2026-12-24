@@ -387,6 +387,7 @@ PATTERNS = [
      re.compile(r"\bhttps://hooks\.slack\.com/services/T[0-9A-Za-z]{8,}/B[0-9A-Za-z]{8,}/[0-9A-Za-z]{24,}")),
     ("discord webhook url",
      re.compile(r"\bhttps://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[0-9A-Za-z_-]{30,}")),
+    ("cloudflare token",       re.compile(r"\bcf(?:k|ut|at|ast)_[A-Za-z0-9_-]{40,}")),
 ]
 
 # ── VALUE layer ──────────────────────────────────────────────────────────────
