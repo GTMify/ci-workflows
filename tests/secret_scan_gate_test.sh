@@ -637,6 +637,9 @@ setup_quoted_png() { stage_file "$1" 'src/quo"te.png' "not really a png"; }
 check_modes "quoted_png_fails" fail setup_quoted_png 0 1 "$(unreadable_block '"src/quo\"te.png"')"
 setup_quoted_dep() { stage_file "$1" 'node_modules/quo"te.js' "ordinary work"; }
 check_modes "quoted_node_modules_fails" fail setup_quoted_dep 0 1 "$(unreadable_block '"node_modules/quo\"te.js"')"
+# Nested, the folder rule WOULD match the printed form, so this pins the order.
+setup_quoted_nested() { stage_file "$1" 'pkg/node_modules/quo"te.js' "ordinary work"; }
+check_modes "quoted_nested_node_modules_fails" fail setup_quoted_nested 0 1 "$(unreadable_block '"pkg/node_modules/quo\"te.js"')"
 
 # ...unless the allowlist holds the exact printed form.
 setup_quoted_allowed() {
