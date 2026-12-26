@@ -557,8 +557,13 @@ PROSE_VALUE = re.compile(
     r"""[^\s"'`/\\:.=,;$()\[\]{}<>]{6,64}`""")
 
 def values_of(label, m):
-    """The values one of VALUE_RULES matched: every one in a prose run, else one."""
-    return PROSE_VALUE.findall(m.group(0)) if label == PROSE else [m.group("value")]
+    """The text that may excuse a match of one of VALUE_RULES: every value in a
+    prose run, else the one value up to the first quote mark of the kind that
+    opened it, escaped or not (GTM-13442). A value ending in a backslash runs on
+    to a later quote mark, and the words it takes in there excuse nothing."""
+    if label == PROSE:
+        return PROSE_VALUE.findall(m.group(0))
+    return [m.group("value").split(m.group("quote"), 1)[0]]
 
 def is_ignored(label, m, line, id_spans):
     # Here a match is ignored only when EVERY value in it is a placeholder or a

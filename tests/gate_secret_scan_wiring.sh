@@ -51,8 +51,9 @@ ok "gate.yml has one 'Secret scan' step, after the junk gate"
 # sim.py walks the job the way Actions does: it evaluates each step's own `if:`
 # against the inputs, skips a step after an earlier failure unless its condition
 # calls always(), and runs the job summary step's block with the outcomes that
-# walk produced. It prints "input <name>=<default>" for secret_scan, one
-# "ran <step>" line per step that ran, and one "summary <line>" per line written.
+# walk produced. It prints "input secret_scan type=... default=... required=...",
+# one "ran <step>" line per step that ran, and one "summary <line>" per line
+# written.
 # Arguments after the file: name=value sets an input, fail:<step> makes a step
 # fail, cancel:<step> gives it the outcome "cancelled".
 cat > "$WORK/sim.py" <<'PY'

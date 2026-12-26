@@ -137,8 +137,23 @@ jobs:
         # prints no summary line. An image-only or allowlisted-only diff is
         # accounted for and passes, as do deletion-only and empty diffs.
         # tests/gate_secret_scan_wiring.sh runs this block verbatim.
+        #
+        # GTM-13442. `uses:` picks this file and ci_ref picks the scripts, so a
+        # caller that moves only the first would scan with an older script and
+        # read green without the three password rules. The step therefore looks
+        # for their names in the loaded script before it scans.
         run: |
           set -euo pipefail
+          missing=""
+          for rule in "credential in prose" "credential assignment" "credential typed into a field"; do
+            if ! grep -qF -- "$rule" .ci-workflows/scripts/secret_scan_gate.sh; then
+              missing="${missing:+$missing, }$rule"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "!! secret scan not run: the loaded secret_scan_gate.sh has no rule named: ${missing}. The scripts came from an older version than this workflow. Set ci_ref to the same ref as uses: in the calling workflow."
+            exit 1
+          fi
           if [ "${{ steps.base.outputs.mode }}" = "audit" ]; then
             in_scope=$(git ls-files | wc -l | tr -d ' ')
             allow_touched=0
