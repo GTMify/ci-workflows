@@ -386,11 +386,12 @@ run_step diff main
 expect "allowlist-only change with no allowlisted skip passes" 0 "1 read plus 0 named skip(s) = 1 accounted for, of 1"
 
 # ── Stubbed script: output that under-counts, without touching the real one ──
-# The step refuses a script that lacks any of these names (GTM-13442), so each
-# stand-in holds all three unless a case says otherwise. A stand-in leaves a file
-# behind when it runs, which is how a case proves that it never did. The copy of
-# gate.yml beside it holds the names too, so a check that looked anywhere but in
-# the script would find them there.
+# The step refuses a script that lacks the line opening any of these rules' entries
+# (GTM-13442, GTM-13450), so each stand-in holds all three unless a case says
+# otherwise. They sit in a quoted heredoc sent to ":", so bash never runs them. A
+# stand-in leaves a file behind when it runs, which is how a case proves that it
+# never did. The copy of gate.yml beside it gets the three lines too, so a check
+# that looked anywhere but in the script would find them there.
 STUB="$WORK/stub"
 STUB_RAN="$WORK/stub_ran"
 RULE_PROSE="credential in prose"
@@ -398,15 +399,28 @@ RULE_ASSIGN="credential assignment"
 RULE_TYPED="credential typed into a field"
 mkdir -p "$STUB/scripts" "$STUB/.github/workflows"
 cp "$GATE" "$STUB/.github/workflows/gate.yml"
+printf '    ("%s",\n' "$RULE_PROSE" "$RULE_ASSIGN" "$RULE_TYPED" >> "$STUB/.github/workflows/gate.yml"
 write_stub() {  # write_stub <its stdout> <rule name it holds ...>
   local out="$1" name
   shift
   rm -f "$STUB_RAN"
   {
     printf '#!/usr/bin/env bash\n'
-    for name in "$@"; do printf '# rule: %s\n' "$name"; done
+    printf ': <<'"'"'RULES'"'"'\n'
+    for name in "$@"; do printf '    ("%s",\n' "$name"; done
+    printf 'RULES\n'
     printf ': > "%s"\n' "$STUB_RAN"
     printf 'cat <<'"'"'OUT'"'"'\n%s\nOUT\n' "$out"
+  } > "$STUB/scripts/secret_scan_gate.sh"
+  ln -sfn "$STUB" "$FX/.ci-workflows"
+}
+write_mention_stub() {  # write_mention_stub <its stdout> <the lines that mention the rules>
+  rm -f "$STUB_RAN"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf ': <<'"'"'RULES'"'"'\n%s\nRULES\n' "$2"
+    printf ': > "%s"\n' "$STUB_RAN"
+    printf 'cat <<'"'"'OUT'"'"'\n%s\nOUT\n' "$1"
   } > "$STUB/scripts/secret_scan_gate.sh"
   ln -sfn "$STUB" "$FX/.ci-workflows"
 }
@@ -505,6 +519,17 @@ refused_unscanned "old scripts: none of the rules is refused before the scan" "$
 write_stub "$CLEAN_AUDIT"
 run_step audit ""
 refused_unscanned "old scripts: audit mode is refused before the scan too" "$RULE_PROSE, $RULE_ASSIGN, $RULE_TYPED"
+
+# GTM-13450: a mention of a rule is not the rule. Only the line that opens its
+# entry in PATTERNS counts, so neither stand-in below is scanned with.
+write_mention_stub "$CLEAN_DIFF" "# $RULE_PROSE
+#    (\"$RULE_ASSIGN\",
+# the rule named $RULE_TYPED"
+run_step diff main
+refused_unscanned "mentions: names only in comments are refused before the scan" "$RULE_PROSE, $RULE_ASSIGN, $RULE_TYPED"
+write_mention_stub "$CLEAN_DIFF" "VALUE_RULES = (\"$RULE_PROSE\", \"$RULE_ASSIGN\", \"$RULE_TYPED\")"
+run_step diff main
+refused_unscanned "mentions: names only on the VALUE_RULES line are refused before the scan" "$RULE_PROSE, $RULE_ASSIGN, $RULE_TYPED"
 use_real
 
 # GTM-8563: the summary and rest parses must not pipe into head. Under pipefail
