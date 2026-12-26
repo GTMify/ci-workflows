@@ -454,7 +454,7 @@ echo "== GTM-12799: a word character glued before the prefix is NOT a hit, all M
 # Each case below is that pattern's own positive value from the block above with
 # one word character glued directly in front, built at runtime from split
 # pieces like the positives. A pass means the gate read the line and none of its
-# 29 patterns flagged it; deleting one pattern's \b turns that pattern's case red.
+# 32 patterns flagged it; deleting one pattern's \b turns that pattern's case red.
 shape_case "google_api_key_glued_prefix"             pass "" "xAI""za$(fill "$URLSAFE" 35)"
 shape_case "google_oauth_client_secret_glued_prefix" pass "" "xGOC""SPX-$(fill "$URLSAFE" 28)"
 shape_case "sendgrid_key_glued_prefix"               pass "" "xSG"".$(fill "$URLSAFE" 22).$(fill "$URLSAFE" 43)"
@@ -522,7 +522,8 @@ echo "== GTM-12787: no gate pattern matches a redaction marker =="
 # The transcript redactor vendors this exact list and re-runs it over its own
 # output, so a pattern that matched a marker would fail every redacted file
 # closed. The PATTERNS block is lifted out of the gate source and compiled as is,
-# and its size is asserted so a later edit cannot shrink what this covers.
+# and its size is asserted so a later edit cannot shrink what this covers: 29
+# vendor and assignment patterns plus the three credential rules of GTM-13191.
 marker_out="$(python3 - "$GATE" <<'PY' 2>&1
 import re, sys
 src = open(sys.argv[1]).read()
@@ -536,7 +537,7 @@ hits = [(label, m) for label, rx in pats for m in markers if rx.search(m)]
 print("patterns={} markers={} hits={}".format(len(pats), len(markers), len(hits)))
 for label, m in hits:
     print("  hit: {} on {}".format(label, m))
-sys.exit(0 if len(pats) == 29 and not hits else 1)
+sys.exit(0 if len(pats) == 32 and not hits else 1)
 PY
 )" && marker_rc=0 || marker_rc=$?
 if [ "$marker_rc" -eq 0 ]; then
@@ -604,6 +605,295 @@ line_case "line_signature_only_key"           fail "aws access key id" "https://
 line_case "line_signature_value_key"          fail "aws access key id" "X-Amz-Signature=$AWS_KEY"
 # One separator only: an equals sign and then a quote is not the start of the value.
 line_case "line_credential_equals_quote"      fail "aws access key id" "X-Amz-Credential=\"$AWS_KEY/20260101\""
+
+echo
+echo "== GTM-13191: password constants, typed passwords, passwords in prose =="
+
+# Every value is made up and joined at run time, and none holds a PLACEHOLDER
+# term. They are short, so the older 20-character assignment detector cannot be
+# the one that fires. MARK is the marker the transcript redactor leaves behind.
+BT="$(printf '\140')"
+PW="Qw7v""Tr9kLm2"
+PW_2="Hn4b""Xc8dZs6"
+PW_WORD="Qwzv""TrpkLmd"
+PW_FAKE="Qw7v""FAKE9kLm2"
+MARK="[REDACTED:resend key]"
+ASSIGN="credential assignment"
+TYPED="credential typed into a field"
+PROSE="credential in prose"
+
+# Rule 1. Flagged: every form of the name and of the quotes.
+line_case "assign_constant"                fail "$ASSIGN" "const PASSWORD = \"$PW\";"
+line_case "assign_passwd"                  fail "$ASSIGN" "PASSWD='$PW'"
+line_case "assign_passphrase"              fail "$ASSIGN" "PASSPHRASE: \"$PW\""
+line_case "assign_prefixed_name"           fail "$ASSIGN" "export E2E_2_PASSWORD=\"$PW\""
+line_case "assign_with_a_type"             fail "$ASSIGN" "const PASSWORD: string = \"$PW\";"
+line_case "assign_with_a_generic_type"     fail "$ASSIGN" "PASSWORD: Final[str | None] = \"$PW\""
+line_case "assign_quoted_json_name"        fail "$ASSIGN" "{\"E2E_PASSWORD\": \"$PW\"}"
+line_case "assign_quoted_dict_name"        fail "$ASSIGN" "creds = {'PASSWORD': '$PW'}"
+line_case "assign_os_environ"              fail "$ASSIGN" "os.environ[\"X_PASSWORD\"] = \"$PW\""
+# Letters only: a backticked value with a digit is reported by the prose rule, and
+# a line gets one label.
+line_case "assign_backtick_value"          fail "$ASSIGN" "const PASSWORD = ${BT}$PW_WORD${BT};"
+line_case "assign_backtick_name_and_value" fail "$ASSIGN" "${BT}DB_PASSWORD${BT}: ${BT}$PW${BT}"
+line_case "assign_one_character"           fail "$ASSIGN" "PASSWORD = \"q\""
+line_case "assign_200_characters"          fail "$ASSIGN" "PASSWORD = \"$(fill "$ALNUM" 200)\""
+line_case "assign_201_characters"          pass ""        "PASSWORD = \"$(fill "$ALNUM" 201)\""
+line_case "assign_other_quote_in_value"    fail "$ASSIGN" "PASSWORD = \"it's$PW\""
+# A placeholder word outside the value excuses nothing.
+line_case "assign_placeholder_in_name"     fail "$ASSIGN" "FAKE_PASSWORD = \"$PW\""
+line_case "assign_placeholder_in_type"     fail "$ASSIGN" "PASSWORD: SampleType = \"$PW\""
+line_case "assign_placeholder_after"       fail "$ASSIGN" "PASSWORD = \"$PW\"  # for example"
+line_case "assign_placeholder_then_real"   fail "$ASSIGN" "PASSWORD = \"$PW_FAKE\"; ADMIN_PASSWORD = \"$PW\""
+# Not flagged.
+line_case "assign_placeholder_value"       pass "" "PASSWORD = \"$PW_FAKE\""
+line_case "assign_lowercase_name"          pass "" "password = \"$PW\""
+line_case "assign_mixed_case_name"         pass "" "const dbPassword = \"$PW\";"
+line_case "assign_lowercase_glued_prefix"  pass "" "dbPASSWORD = \"$PW\""
+line_case "assign_longer_name"             pass "" "PASSWORD_FIELD = \"$PW\""
+line_case "assign_empty"                   pass "" "PASSWORD = \"\""
+line_case "assign_marker_only"             pass "" "PASSWORD = \"$MARK\""
+line_case "assign_angle_bracket"           pass "" "PASSWORD = \"<$PW\""
+line_case "assign_double_brace"            pass "" "PASSWORD: \"{{ $PW }}\""
+line_case "assign_brace_percent"           pass "" "PASSWORD: \"{% $PW %}\""
+line_case "assign_op_reference"            pass "" "PASSWORD=\"op://vault/item/$PW\""
+line_case "assign_shell_name"              pass "" "PASSWORD=\"\$$PW\""
+line_case "assign_shell_brace"             pass "" "PASSWORD=\"\${$PW}\""
+line_case "assign_shell_command"           pass "" "PASSWORD=\"\$(get $PW)\""
+line_case "assign_environment_read"        pass "" "PASSWORD = os.environ[\"X_PASSWORD\"]"
+line_case "assign_double_equals"           pass "" "if PASSWORD == \"$PW\":"
+line_case "assign_triple_equals"           pass "" "if (PASSWORD === \"$PW\") {"
+line_case "assign_own_name"                pass "" "{ PASSWORD: \"PASSWORD\" }"
+line_case "assign_own_prefixed_name"       pass "" "{\"E2E_PASSWORD\": \"E2E_PASSWORD\"}"
+line_case "assign_name_then_next_line"     pass "" "$(printf 'PASSWORD =\n"%s"' "$PW")"
+
+# Rule 2.
+line_case "typed_type"                     fail "$TYPED" "await page.type('input[type=\"password\"]', \"$PW\");"
+line_case "typed_fill"                     fail "$TYPED" "await page.fill(\"#password\", '$PW')"
+line_case "typed_passwd_any_case"          fail "$TYPED" "page.fill('#userPassWd', '$PW')"
+line_case "typed_backticks"                fail "$TYPED" "page.fill(${BT}#password${BT}, ${BT}$PW_WORD${BT})"
+line_case "typed_placeholder_in_selector"  fail "$TYPED" "page.fill('input[placeholder=\"Password\"]', '$PW')"
+line_case "typed_placeholder_after"        fail "$TYPED" "page.fill('#password', '$PW') // for example"
+line_case "typed_placeholder_value"        pass "" "page.fill('#password', '$PW_FAKE')"
+line_case "typed_other_field"              pass "" "page.fill('#username', '$PW')"
+line_case "typed_empty"                    pass "" "page.fill('#password', '')"
+line_case "typed_marker_only"              pass "" "page.fill('#password', '$MARK')"
+line_case "typed_angle_bracket"            pass "" "page.fill('#password', '<$PW')"
+line_case "typed_double_brace"             pass "" "page.fill('#password', '{{ $PW }}')"
+line_case "typed_brace_percent"            pass "" "page.fill('#password', '{% $PW %}')"
+line_case "typed_op_reference"             pass "" "page.fill('#password', 'op://vault/item/$PW')"
+line_case "typed_shell_name"               pass "" "page.fill('#password', '\$$PW')"
+line_case "typed_shell_brace"              pass "" "page.fill('#password', ${BT}\${$PW}${BT})"
+line_case "typed_shell_command"            pass "" "page.fill('#password', '\$(get $PW)')"
+line_case "typed_environment_read"         pass "" "page.fill('#password', os.environ[\"X_PASSWORD\"])"
+line_case "typed_selector_then_next_line"  pass "" "$(printf "page.fill('#password',\n'%s')" "$PW")"
+
+# Rule 3.
+line_case "prose_direct"                   fail "$PROSE" "The password is ${BT}$PW${BT}."
+line_case "prose_uppercase_word"           fail "$PROSE" "PASSWORD: ${BT}$PW${BT}"
+line_case "prose_passwd"                   fail "$PROSE" "passwd ${BT}$PW${BT}"
+line_case "prose_passphrase"               fail "$PROSE" "Passphrase ${BT}$PW${BT}"
+line_case "prose_passcode"                 fail "$PROSE" "passcode ${BT}$PW${BT}"
+line_case "prose_item_in_between"          fail "$PROSE" "The password for ${BT}admin@site.invalid${BT} is ${BT}$PW${BT}."
+line_case "prose_after_120_characters"     fail "$PROSE" "password$(fill " ab" 120)${BT}$PW${BT}"
+line_case "prose_after_121_characters"     pass ""       "password$(fill " ab" 121)${BT}$PW${BT}"
+line_case "prose_64_characters"            fail "$PROSE" "password ${BT}$(fill "$ALNUM" 64)${BT}"
+line_case "prose_65_characters"            pass ""       "password ${BT}$(fill "$ALNUM" 65)${BT}"
+line_case "prose_6_characters"             fail "$PROSE" "password ${BT}${PW:0:6}${BT}"
+line_case "prose_5_characters"             pass ""       "password ${BT}${PW:0:5}${BT}"
+line_case "prose_placeholder_in_between"   fail "$PROSE" "The password, for example, is ${BT}$PW${BT}."
+line_case "prose_placeholder_then_real"    fail "$PROSE" "password ${BT}$PW_FAKE${BT} or ${BT}$PW${BT}"
+line_case "prose_real_then_placeholder"    fail "$PROSE" "password ${BT}$PW${BT} or ${BT}$PW_FAKE${BT}"
+# The real value is past 120 characters from the word, but not from the
+# placeholder before it, so only a run that goes on can reach it.
+line_case "prose_real_far_from_the_word"   fail "$PROSE" "password$(fill " ab" 110)${BT}$PW_FAKE${BT}$(fill " ab" 110)${BT}$PW${BT}"
+line_case "prose_run_ends_then_new_word"   fail "$PROSE" "password ${BT}$PW_FAKE${BT} { x } password ${BT}$PW${BT}"
+# A path between the word and the value is neither a value nor an excuse.
+line_case "prose_placeholder_path_between" fail "$PROSE" "password in ${BT}docs/example1.md${BT} is ${BT}$PW${BT}"
+line_case "prose_sample_key_beside_real"   fail "$PROSE" "password ${BT}${STRIPE_DOC_KEY}${BT} or ${BT}$PW${BT}"
+line_case "prose_placeholder_value"        pass "" "password ${BT}$PW_FAKE${BT}"
+line_case "prose_two_placeholders"         pass "" "password ${BT}$PW_FAKE${BT} or ${BT}x${PW_FAKE}${BT}"
+line_case "prose_path"                     pass "" "The password is in ${BT}docs/setup2/readme${BT}."
+line_case "prose_file_name"                pass "" "The password is in ${BT}setup2.txt${BT}."
+line_case "prose_no_digit"                 pass "" "The password is ${BT}abcdefghij${BT}."
+line_case "prose_no_letter"                pass "" "The password is ${BT}82736455${BT}."
+line_case "prose_double_quotes"            pass "" "The password is \"$PW\"."
+line_case "prose_brace_in_between"         pass "" "password { x } ${BT}$PW${BT}"
+line_case "prose_longer_word"              pass "" "passwords ${BT}$PW${BT}, password_hint ${BT}$PW${BT}"
+line_case "prose_value_on_next_line"       pass "" "$(printf 'The password is\n%s%s%s' "$BT" "$PW" "$BT")"
+
+# A finding names the file, the line and the label, and never the value.
+# hidden_case <name> <label> <line>
+hidden_case() {
+  local d out rc=0 why=""
+  d="$(new_repo)"
+  stage_file "$d" "src/line.txt" "$3"
+  out="$(cd "$d" && bash "$GATE" --staged 2>&1)" || rc=$?
+  rm -rf "$d"
+  [ "$rc" -eq 1 ] || why="expected exit 1 got $rc"
+  printf '%s\n' "$out" | grep -qxF -- "   src/line.txt:1  $2" || why="${why:-no exact finding line}"
+  case "$out" in
+    *"$PW"*|*"$PW_2"*) why="the output holds the value" ;;
+  esac
+  if [ -z "$why" ]; then
+    printf '  ok    %-42s %s\n' "$1" "file, line and label only"
+    pass_count=$((pass_count + 1))
+  else
+    printf '  FAIL  %-42s %s\n' "$1" "$why"
+    fail_count=$((fail_count + 1))
+  fi
+}
+hidden_case "assign_value_is_not_printed" "$ASSIGN" "PASSWORD = \"$PW\""
+hidden_case "typed_value_is_not_printed"  "$TYPED"  "page.fill('#password', '$PW')"
+hidden_case "prose_value_is_not_printed"  "$PROSE"  "password ${BT}$PW${BT} or ${BT}$PW_2${BT}"
+
+echo
+echo "== GTM-13191: the same rules, tested on the compiled patterns themselves =="
+
+# The scan reads one line at a time and ignores any value holding REDACTED, so it
+# cannot show whether a skip or a line break is handled by the PATTERN or by the
+# script around it. A copy of the list elsewhere takes only the patterns and reads
+# whole strings, so each such case is asserted here on the lifted list.
+# The output goes to a file: bash 3.2 misreads quotes in a heredoc inside $( ).
+PAT_OUT="$(mktemp)"
+python3 - "$GATE" > "$PAT_OUT" 2>&1 <<'PY'
+import ast, re, sys
+
+src = open(sys.argv[1]).read()
+start = src.index("\nPATTERNS = [") + 1
+block = src[start:src.index("\n]\n", start) + 2]
+ns = {"re": re}
+exec(block, ns)
+patterns = ns["PATTERNS"]
+rules = dict(patterns)
+ASSIGN, TYPED = "credential assignment", "credential typed into a field"
+PROSE = "credential in prose"
+BT = chr(96)
+PW = "Qw7v" + "Tr9kLm2"
+PW_2 = "Hn4b" + "Xc8dZs6"
+MARK = "[REDACTED:" + "resend key]"
+
+def report(name, ok, detail=""):
+    print("  {}  {:<42} {}".format("ok  " if ok else "FAIL", name, detail))
+
+def case(name, label, text, want, value=None):
+    """want: does the pattern match? value: what its value group must hold."""
+    rx = rules.get(label)
+    if rx is None:
+        return report(name, False, "no rule named " + label)
+    m = rx.search(text)
+    if bool(m) != want:
+        return report(name, False, "matched" if m else "did not match")
+    if value is not None and m.group("value") != value:
+        return report(name, False, "the value group is wrong")
+    report(name, True, "matched" if m else "not matched")
+
+# The list itself.
+last = [label for label, _ in patterns][-3:]
+report("pattern_last_three_in_order", last == [PROSE, ASSIGN, TYPED], str(last))
+entries = ast.parse(block).body[0].value.elts[-3:]
+plain = all(isinstance(e.elts[1], ast.Call) and not e.elts[1].keywords
+            and [type(a) for a in e.elts[1].args] == [ast.Constant] for e in entries)
+report("pattern_one_string_no_flags",
+       last == [PROSE, ASSIGN, TYPED] and plain
+       and all(rules[label].flags == re.compile("").flags for label in last))
+report("pattern_labels_hold_no_trigger_word",
+       last == [PROSE, ASSIGN, TYPED]
+       and not any(re.search("(?i)password|passwd|passphrase|passcode", label) for label in last))
+
+# "Neither rule 1 nor rule 2 matches", each case on both rules.
+heads = ((ASSIGN, "assign", "PASSWORD = ", ""),
+         (TYPED, "typed", "page.fill('#password', ", ")"))
+for label, tag, head, tail in heads:
+    for qname, q in (("double", '"'), ("single", "'"), ("backtick", BT)):
+        def lit(value):
+            return head + q + value + q + tail
+        name = "pattern_{}_{}_".format(tag, qname)
+        case(name + "real", label, lit(PW), True, PW)
+        case(name + "empty", label, lit(""), False)
+        case(name + "marker_alone", label, lit(MARK), False)
+        case(name + "marker_then_value", label, lit(MARK + PW), True, MARK + PW)
+        case(name + "value_then_marker", label, lit(PW + MARK), True, PW + MARK)
+        case(name + "two_markers", label, lit(MARK + MARK), True)
+        for what, begin in (("angle", "<"), ("double_brace", "{{"), ("brace_percent", "{%"),
+                            ("op_reference", "op://"), ("shell_name", "$X"),
+                            ("shell_brace", "${"), ("shell_command", "$(")):
+            case(name + what, label, lit(begin + PW), False)
+        case(name + "escaped_quote", label, lit(PW + "\\" + q + PW_2), True, PW + "\\" + q + PW_2)
+        case(name + "ends_in_backslash", label, lit(PW + "\\"), True, PW + "\\")
+case("pattern_assign_environment_read", ASSIGN, 'PASSWORD = os.environ["X_PASSWORD"]', False)
+case("pattern_typed_environment_read", TYPED, "page.fill('#password', os.environ[\"X_PASSWORD\"])", False)
+case("pattern_assign_comparison", ASSIGN, 'PASSWORD == "{0}" or PASSWORD === "{0}"'.format(PW), False)
+case("pattern_assign_not_equal", ASSIGN, 'PASSWORD != "{}"'.format(PW), False)
+case("pattern_assign_longer_name", ASSIGN, 'PASSWORD_FIELD = "{}"'.format(PW), False)
+case("pattern_assign_lowercase", ASSIGN, 'password = "{}"'.format(PW), False)
+case("pattern_assign_own_name", ASSIGN, '{ PASSWORD: "PASSWORD" }', False)
+case("pattern_assign_own_prefixed_name", ASSIGN, '"E2E_PASSWORD": "E2E_PASSWORD"', False)
+case("pattern_assign_own_name_plus_text", ASSIGN, 'PASSWORD = "PASSWORD{}"'.format(PW), True)
+case("pattern_assign_type_before_value", ASSIGN, 'PASSWORD: string = "{}"'.format(PW), True, PW)
+case("pattern_typed_value_is_second", TYPED, "page.type('#password', '{}')".format(PW), True, PW)
+
+# No match crosses a line break, at any place where the rule allows a gap.
+for bname, brk in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+    for i, text in enumerate((
+            'PASSWORD{b}= "{v}"', 'PASSWORD ={b}"{v}"', '"PASSWORD"{b}: "{v}"', 'PASSWORD:{b}str = "{v}"',
+            'PASSWORD: str{b}= "{v}"', 'os.environ["PASSWORD"{b}] = "{v}"', 'PASSWORD = "{v}{b}{v}"')):
+        case("pattern_assign_break_{}_{}".format(bname, i), ASSIGN, text.format(b=brk, v=PW), False)
+    for i, text in enumerate((
+            "page.fill({b}'#password', '{v}')", "page.fill('#password'{b}, '{v}')",
+            "page.fill('#password',{b}'{v}')", "page.fill('#a{b}password', '{v}')",
+            "page.fill('#password{b}a', '{v}')", "page.fill('#password', '{v}{b}{v}')")):
+        case("pattern_typed_break_{}_{}".format(bname, i), TYPED, text.format(b=brk, v=PW), False)
+    case("pattern_prose_break_" + bname, PROSE, "password{0}{1}{2}{1}".format(brk, BT, PW), False)
+
+# Every character the prose value may not hold, each in an otherwise good value.
+for ch in " \t\"'/\\:.=,;$()[]{}<>":
+    case("pattern_prose_refuses_ord_{}".format(ord(ch)), PROSE,
+         "password {0}Qw7v{1}Tr9kLm2{0}".format(BT, ch), False)
+
+# One match covers the whole run, however many values it holds.
+run = "password {0}{1}{0} then {0}{2}{0} and {0}{1}{0}".format(BT, PW, PW_2)
+m = rules[PROSE].search(run) if PROSE in rules else None
+report("pattern_prose_one_match_for_the_run", bool(m) and m.end() == len(run))
+
+# The script splits a run into its values with PROSE_VALUE, which has to stay the
+# same text as the value inside the rule.
+at = src.find("\nPROSE_VALUE = re.compile(")
+if at >= 0:
+    exec(src[at:src.index("\n\n", at)], ns)
+report("prose_value_is_the_rule_s_own_text",
+       at >= 0 and PROSE in rules and ns["PROSE_VALUE"].pattern in rules[PROSE].pattern)
+
+# Replace every match with its marker, rule by rule, then look again: nothing may
+# match a second time and no value may be left. This is what the order is for.
+LONG = ("SyNtHeTiC0q" * 6)[:56]
+for name, text, values in (
+        ("two_values", "password {0}{1}{0} or {0}{2}{0}".format(BT, PW, PW_2), (PW, PW_2)),
+        ("value_then_item_id", "password {0}{1}{0} in item {0}{2}{0}".format(BT, PW, "a1b2" * 6), (PW, "a1b2")),
+        ("long_then_90_later", "password {0}{1}{0}{3}{0}{2}{0}".format(BT, LONG, PW, " ab" * 30), (LONG, PW)),
+        ("assign_then_prose", 'PASSWORD = "{1}"; run {0}{2}{0}'.format(BT, PW, PW_2), (PW, PW_2)),
+        ("typed_then_prose", "page.fill('#password', '{1}'); run {0}{2}{0}".format(BT, PW, PW_2), (PW, PW_2)),
+        ("marker_and_tail", 'PASSWORD = "{}{}"'.format(MARK, PW), (PW,)),
+        ("typed_marker_and_tail", "page.fill('#password', '{}{}')".format(MARK, PW), (PW,))):
+    out = text
+    for label, rx in patterns:
+        out = rx.sub("[REDACTED:" + label + "]", out)
+    again = [label for label, rx in patterns if rx.search(out)]
+    left = [v for v in values if v in out]
+    report("replaced_in_full_" + name, not again and not left,
+           "matches again: {}, values left: {}".format(len(again), len(left)))
+PY
+pat_rc=$?
+cat "$PAT_OUT"
+pat_ok="$(grep -c '^  ok  ' "$PAT_OUT")"
+pat_bad="$(grep -c '^  FAIL' "$PAT_OUT")"
+rm -f "$PAT_OUT"
+pass_count=$((pass_count + pat_ok))
+fail_count=$((fail_count + pat_bad))
+if [ "$pat_rc" -ne 0 ]; then
+  printf '  FAIL  %-42s exit %s\n' "pattern_block_ran_to_its_end" "$pat_rc"
+  fail_count=$((fail_count + 1))
+fi
 
 echo
 echo "== GTM-12302: a path the scan cannot open fails it, in every mode =="
