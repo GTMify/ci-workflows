@@ -3,11 +3,13 @@
 # gate_secret_scan_wiring.sh: prove the "Secret scan" step in gate.yml is WIRED.
 #
 # tests/secret_scan_gate_test.sh proves the script works. This proves the step a
-# tier-a caller actually runs: it reads the step's `run:` block out of gate.yml,
+# caller actually runs: it reads the step's `run:` block out of gate.yml,
 # checks its `if:` and its position after the junk gate, substitutes the two
 # steps.base outputs the way Actions would, and executes the block verbatim inside
 # throwaway fixture repositories. A step that drifted from the script, lost its
-# tier guard, or stopped refusing an empty scan turns this red. GTM-8555.
+# guard, or stopped refusing an empty scan turns this red. GTM-8555. It also walks
+# the job to show which steps each tier runs, with and without the secret_scan
+# input, and what the job summary line says about them. GTM-13191.
 #
 # Not named *_test.sh on purpose: self-test.yml runs it as its own caller-shape
 # job, so the per-suite loop does not run it a second time.
@@ -37,15 +39,186 @@ hits = [s for s in steps if s.get("name") == "Secret scan"]
 if len(hits) != 1:
     sys.exit("expected exactly one 'Secret scan' step in gate.yml, found {}".format(len(hits)))
 step = hits[0]
-if step.get("if") != "inputs.tier == 'a'":
-    sys.exit("'Secret scan' step guard is {!r}, expected \"inputs.tier == 'a'\"".format(step.get("if")))
 if names.index("Secret scan") < names.index("Junk-file gate"):
     sys.exit("'Secret scan' must run after 'Junk-file gate'")
 if "secret_scan_gate.sh" not in step["run"]:
     sys.exit("'Secret scan' step does not call secret_scan_gate.sh")
 open(sys.argv[2], "w").write(step["run"])
 PY
-ok "gate.yml has one 'Secret scan' step, tier-a guarded, after the junk gate"
+ok "gate.yml has one 'Secret scan' step, after the junk gate"
+
+# ── Which steps run, and what the job summary says (GTM-13191) ───────────────
+# sim.py walks the job the way Actions does: it evaluates each step's own `if:`
+# against the inputs, skips a step after an earlier failure unless its condition
+# calls always(), and runs the job summary step's block with the outcomes that
+# walk produced. It prints "input <name>=<default>" for secret_scan, one
+# "ran <step>" line per step that ran, and one "summary <line>" per line written.
+# Arguments after the file: name=value sets an input, fail:<step> makes a step
+# fail, cancel:<step> gives it the outcome "cancelled".
+cat > "$WORK/sim.py" <<'PY'
+import os, re, subprocess, sys, tempfile, yaml
+doc = yaml.safe_load(open(sys.argv[1]))
+# YAML reads the bare key `on` as the boolean true.
+declared = (doc.get("on") or doc[True])["workflow_call"]["inputs"]
+inputs = {name: spec.get("default", "") for name, spec in declared.items()}
+ending = {}
+for arg in sys.argv[2:]:
+    if arg.startswith("fail:"):
+        ending[arg[5:]] = "failure"
+    elif arg.startswith("cancel:"):
+        ending[arg[7:]] = "cancelled"
+    else:
+        name, value = arg.split("=", 1)
+        if name not in declared:
+            sys.exit("gate.yml declares no input named " + name)
+        inputs[name] = value == "true" if declared[name]["type"] == "boolean" else value
+if "secret_scan" in declared:
+    spec = declared["secret_scan"]
+    print("input secret_scan type={} default={} required={}".format(
+        spec["type"], spec.get("default"), spec.get("required", False)))
+
+TOKEN = re.compile(r"\s*('[^']*'|\|\||&&|==|!=|[()]|[A-Za-z_][\w.-]*)")
+def evaluate(cond):
+    cond, out, at = cond.strip(), [], 0
+    while at < len(cond):
+        m = TOKEN.match(cond, at)
+        if not m:
+            sys.exit("cannot read the condition: " + cond)
+        t, at = m.group(1), m.end()
+        if t.startswith("inputs."):
+            if t[7:] not in inputs:
+                sys.exit("a condition names an undeclared input: " + t)
+            out.append(repr(inputs[t[7:]]))
+        elif t == "always":
+            out.append("bool")    # always() reads as bool(), made true below
+        elif t[0] == "'" or t in ("==", "!=", "(", ")"):
+            out.append(t)
+        elif t in ("||", "&&"):
+            out.append({"||": "or", "&&": "and"}[t])
+        else:
+            sys.exit("unknown word in a condition: " + t)
+    return bool(eval(" ".join(out).replace("bool ( )", "True"), {}))
+
+steps = doc["jobs"]["gate"]["steps"]
+unknown = set(ending) - {s.get("name") for s in steps}
+if unknown:
+    sys.exit("no such step: " + ", ".join(sorted(unknown)))
+outcomes, failed = {}, False
+for s in steps:
+    cond = str(s.get("if", "'x' == 'x'"))
+    if "always()" in cond and s is steps[-1]:
+        names = dict(os.environ)
+        for key, value in s.get("env", {}).items():
+            names[key] = re.sub(r"\$\{\{ steps\.([\w-]+)\.outcome \}\}",
+                                lambda m: outcomes.get(m.group(1), ""), str(value))
+            if "${{" in names[key]:
+                sys.exit("unsubstituted expression left in the summary step")
+        if "${{" in s["run"]:
+            sys.exit("the summary step's block holds an expression")
+        with tempfile.NamedTemporaryFile("r") as f:
+            names["GITHUB_STEP_SUMMARY"] = f.name
+            subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", s["run"]],
+                           env=names, check=True)
+            for line in f.read().splitlines():
+                print("summary " + line)
+        continue
+    runs = evaluate(cond) and (not failed or "always()" in cond)
+    outcome = ending.get(s.get("name"), "success") if runs else "skipped"
+    failed = failed or outcome in ("failure", "cancelled")
+    if s.get("id"):
+        outcomes[s["id"]] = outcome
+    if runs:
+        print("ran " + str(s.get("name")))
+PY
+
+sim() {  # sim <input or ending ...> ; sets SIM
+  SIM=$(python3 "$WORK/sim.py" "$GATE" "$@" 2>&1) || SIM="$SIM
+sim.py failed"
+}
+sim_has() {  # sim_has <label> <whole line that must be printed>
+  if printf '%s\n' "$SIM" | grep -qxF -- "$2" && ! printf '%s\n' "$SIM" | grep -qxF "sim.py failed"; then
+    ok "$1"
+  else
+    bad "$1: wanted [$2], got:"
+    printf '%s\n' "$SIM" | sed 's/^/       | /'
+  fi
+}
+sim_lacks() {  # sim_lacks <label> <whole line that must not be printed>
+  if printf '%s\n' "$SIM" | grep -qxF -- "$2" || printf '%s\n' "$SIM" | grep -qxF "sim.py failed"; then
+    bad "$1: did not want [$2], got:"
+    printf '%s\n' "$SIM" | sed 's/^/       | /'
+  else
+    ok "$1"
+  fi
+}
+sim_ran() {  # sim_ran <label> <names of every step that must have run, one per line>
+  local got
+  got=$(printf '%s\n' "$SIM" | sed -n 's/^ran //p')
+  if [ "$got" = "$2" ]; then ok "$1"; else bad "$1: wanted [$2], got [$got]"; fi
+}
+
+# The guard.
+sim tier=a
+sim_has "secret_scan is an optional boolean, off by default" "input secret_scan type=boolean default=False required=False"
+sim_has "guard: tier a runs the secret scan" "ran Secret scan"
+sim tier=b
+sim_lacks "guard: tier b without secret_scan does not run it" "ran Secret scan"
+sim tier=c
+sim_lacks "guard: tier c without secret_scan does not run it" "ran Secret scan"
+sim tier=b secret_scan=true
+sim_has "guard: tier b with secret_scan runs it" "ran Secret scan"
+sim tier=c secret_scan=false
+sim_lacks "guard: tier c with secret_scan false does not run it" "ran Secret scan"
+sim tier=c secret_scan=true
+sim_has "guard: tier c with secret_scan runs it" "ran Secret scan"
+
+# With secret_scan left out, each tier runs exactly the steps it always did.
+SETUP="Check out the calling repository
+Check out the shared check scripts
+Resolve the comparison base
+Junk-file gate"
+sim tier=a
+sim_ran "tier a runs the same steps as before" "$SETUP
+Secret scan
+Shell gate
+Settings gate
+Hook smoke
+Frontmatter gate"
+sim tier=b "build_cmd=npm run build"
+sim_ran "tier b runs the same steps as before" "$SETUP
+Shell gate
+Set up Node
+Build"
+sim tier=c
+sim_ran "tier c runs the same steps as before" "$SETUP"
+sim tier=c house_style=true
+sim_ran "tier c with house style runs the same steps as before" "$SETUP
+Check out the house-style linter
+House-style gate"
+sim tier=c secret_scan=true
+sim_ran "tier c with secret_scan adds the secret scan and nothing else" "$SETUP
+Secret scan"
+
+# The job summary: one line, and a check counts as run only when its step
+# finished, passed or failed.
+sim tier=a
+sim_has "summary: tier a" "summary Gate checks: junk run, secret scan run, shell run, settings run, hook run, frontmatter run, build not run, house style not run."
+SUMMARY_LINES=$(printf '%s\n' "$SIM" | grep -c '^summary ' || true)
+if [ "$SUMMARY_LINES" = 1 ]; then ok "summary: exactly one line"; else bad "summary: $SUMMARY_LINES lines, wanted 1"; fi
+sim tier=b "build_cmd=npm run build" house_style=true
+sim_has "summary: tier b with a build and house style" "summary Gate checks: junk run, secret scan not run, shell run, settings not run, hook not run, frontmatter not run, build run, house style run."
+sim tier=c
+sim_has "summary: tier c without secret_scan" "summary Gate checks: junk run, secret scan not run, shell not run, settings not run, hook not run, frontmatter not run, build not run, house style not run."
+sim tier=c secret_scan=true
+sim_has "summary: tier c with secret_scan" "summary Gate checks: junk run, secret scan run, shell not run, settings not run, hook not run, frontmatter not run, build not run, house style not run."
+sim tier=a "fail:Junk-file gate"
+sim_has "summary: checks skipped after an earlier failure are not run" "summary Gate checks: junk run, secret scan not run, shell not run, settings not run, hook not run, frontmatter not run, build not run, house style not run."
+sim tier=a "fail:Secret scan"
+sim_has "summary: a failed check counts as run" "summary Gate checks: junk run, secret scan run, shell not run, settings not run, hook not run, frontmatter not run, build not run, house style not run."
+sim tier=a "cancel:Shell gate"
+sim_has "summary: a cancelled check is not run" "summary Gate checks: junk run, secret scan run, shell not run, settings not run, hook not run, frontmatter not run, build not run, house style not run."
+sim tier=a "fail:Check out the shared check scripts"
+sim_has "summary: no check ran when the setup failed" "summary Gate checks: junk not run, secret scan not run, shell not run, settings not run, hook not run, frontmatter not run, build not run, house style not run."
 
 render() {  # render <mode> <ref> <out>
   local mode="$1" ref="$2" out="$3"
@@ -114,6 +287,23 @@ secret_line > "$FX/settings.txt"
 git -C "$FX" add settings.txt && git -C "$FX" commit -q -m red
 run_step diff main
 expect "red: secret-shaped line fails the step" nonzero "SECRET SCAN FAILED"
+
+# RED for a content repository (GTM-13191): with tier c and secret_scan on, the
+# step is reached and a made-up password in prose fails it.
+prose_line() {
+  local tick word val
+  tick=$(printf '\140')
+  word="pass""word"
+  val="Qw7v""Tr9kLm2"
+  printf 'The %s is %s%s%s.\n' "$word" "$tick" "$val" "$tick"
+}
+scenario prose
+prose_line > "$FX/notes.md"
+git -C "$FX" add notes.md && git -C "$FX" commit -q -m prose
+sim tier=c secret_scan=true
+sim_has "red: tier c with secret_scan reaches the step" "ran Secret scan"
+run_step diff main
+expect "red: a password in prose fails the step" nonzero "notes.md:1  credential in prose"
 
 # GREEN: the same fixture without that line.
 scenario green
