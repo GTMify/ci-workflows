@@ -141,12 +141,14 @@ jobs:
         # GTM-13442. `uses:` picks this file and ci_ref picks the scripts, so a
         # caller that moves only the first would scan with an older script and
         # read green without the three password rules. The step therefore looks
-        # for their names in the loaded script before it scans.
+        # in the loaded script, before it scans, for the line that opens each
+        # rule's entry in PATTERNS. A name in a comment, or in the logic that
+        # ignores a match, proves nothing (GTM-13450).
         run: |
           set -euo pipefail
           missing=""
           for rule in "credential in prose" "credential assignment" "credential typed into a field"; do
-            if ! grep -qF -- "$rule" .ci-workflows/scripts/secret_scan_gate.sh; then
+            if ! grep -qE "^[[:space:]]*\(\"$rule\",[[:space:]]*$" .ci-workflows/scripts/secret_scan_gate.sh; then
               missing="${missing:+$missing, }$rule"
             fi
           done

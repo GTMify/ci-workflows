@@ -737,6 +737,10 @@ line_case "typed_word_after_backtick"      fail "$TYPED" "page.fill('#password',
 line_case "typed_key_after_single"         fail "$TYPED" "page.fill('#password', '$PW\\'); // $STRIPE_DOC_KEY isn't live"
 line_case "typed_key_after_double"         fail "$TYPED" "page.fill('#password', \"$PW\\\"); // $STRIPE_DOC_KEY not \"live"
 line_case "typed_key_after_backtick"       fail "$TYPED" "page.fill('#password', ${BT}$PW_WORD\\${BT}); // $STRIPE_DOC_KEY not ${BT}live"
+# GTM-13450. The excusing word sits between two escaped quote marks, so only a cut
+# at the first one flags the line.
+line_case "assign_word_between_escaped"    fail "$ASSIGN" "PASSWORD='$PW\\'  # sample \\' isn't live"
+line_case "typed_word_between_escaped"     fail "$TYPED" "page.fill('#password', '$PW\\'); // sample \\' isn't live"
 # The accepted cost: a made-up value needs its FAKE before an escaped quote.
 line_case "assign_fake_after_escaped"      fail "$ASSIGN" "PASSWORD='$PW\\'$PW_FAKE'"
 line_case "typed_fake_after_escaped"       fail "$TYPED" "page.fill('#password', '$PW\\'$PW_FAKE')"
