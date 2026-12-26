@@ -388,6 +388,44 @@ PATTERNS = [
     ("discord webhook url",
      re.compile(r"\bhttps://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/webhooks/[0-9]+/[0-9A-Za-z_-]{30,}")),
     ("cloudflare token",       re.compile(r"\bcf(?:k|ut|at|ast)_[A-Za-z0-9_-]{40,}")),
+    # GTM-13191: three shapes with no vendor prefix. The transcript redactor applies
+    # this list in order, replaces each match with "[REDACTED:<label>]" and runs the
+    # list again, which fixes four things here. The prose rule comes first, because
+    # the other two replace the word it starts from. One prose match takes the whole
+    # run of values. No label holds a word the prose rule starts from. And whatever
+    # these rules must not match is refused by the pattern itself, since a copy of
+    # the list has none of the code below. The redactor also reads whole strings, so
+    # no gap may cross a line break: use [ \t]*, never a bare \s*.
+    #
+    # The word, then every backticked value that starts within 120 characters of it
+    # or of the value before. PROSE_VALUE below repeats the value's text.
+    ("credential in prose",
+     re.compile(r"""\b(?i:password|passwd|passphrase|passcode)\b"""
+                r"""(?:[^{}\r\n]{0,120}?"""
+                r"""`(?=[^\s"'`/\\:.=,;$()\[\]{}<>]{0,63}[A-Za-z])"""
+                r"""(?=[^\s"'`/\\:.=,;$()\[\]{}<>]{0,63}[0-9])"""
+                r"""[^\s"'`/\\:.=,;$()\[\]{}<>]{6,64}`)+""")),
+    # An uppercase name, quoted or not, with an optional type before the "=". The
+    # value may not be exactly one marker, the name itself, a template, a shell
+    # variable or an op reference. Its last line tries escaped quotes first, then
+    # a value that ends in a backslash.
+    ("credential assignment",
+     re.compile(r"""(?<![A-Za-z0-9_])(?P<name>[A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE))"""
+                r"""(?:["'`](?:[ \t]*\])?)?[ \t]*"""
+                r"""(?::[ \t]*(?:&?(?:'static[ \t]+)?[A-Za-z_][A-Za-z0-9_.]*(?:[\[<][^\r\n"'`=:;{}()]{0,80}[\]>])?\??"""
+                r"""(?:[ \t]*\|[ \t]*[A-Za-z_][A-Za-z0-9_.]*)*[ \t]*)?=|[:=])[ \t]*"""
+                r"""(?P<quote>["'`])"""
+                r"""(?!\[REDACTED:[^\[\]"'`\r\n]+\](?P=quote)|(?P=name)(?P=quote)|<|\{\{|\{%|op://|\$[A-Za-z_{(])"""
+                r"""(?P<value>(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n]){1,200}|(?:(?!(?P=quote))[^\r\n]){1,200})(?P=quote)""")),
+    # .type( or .fill( with a quoted selector naming the field, then the value. The
+    # same values are refused, except that there is no name to compare with.
+    ("credential typed into a field",
+     re.compile(r"""\.(?:type|fill)\([ \t]*(?P<selector>["'`])"""
+                r"""(?=(?:\\[^\r\n]|(?!(?P=selector))[^\\\r\n])*?(?i:password|passwd))"""
+                r"""(?:\\[^\r\n]|(?!(?P=selector))[^\\\r\n])*(?P=selector)[ \t]*,[ \t]*"""
+                r"""(?P<quote>["'`])"""
+                r"""(?!\[REDACTED:[^\[\]"'`\r\n]+\](?P=quote)|<|\{\{|\{%|op://|\$[A-Za-z_{(])"""
+                r"""(?P<value>(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n]){1,200}|(?:(?!(?P=quote))[^\r\n]){1,200})(?P=quote)""")),
 ]
 
 # ── VALUE layer ──────────────────────────────────────────────────────────────
@@ -508,7 +546,26 @@ def starts_credential_value(m, line):
     return name >= 0 and bool(
         CREDENTIAL_SEPARATOR.fullmatch(line, name + len(CREDENTIAL_NAME), m.start()))
 
+# The three rules of GTM-13191. Only their VALUES can excuse a match: a placeholder
+# word in the variable name, the selector or the words before the value does not.
+PROSE = "credential in prose"
+VALUE_RULES = (PROSE, "credential assignment", "credential typed into a field")
+# One value of the prose rule, in the rule's own text; the test suite compares them.
+PROSE_VALUE = re.compile(
+    r"""`(?=[^\s"'`/\\:.=,;$()\[\]{}<>]{0,63}[A-Za-z])"""
+    r"""(?=[^\s"'`/\\:.=,;$()\[\]{}<>]{0,63}[0-9])"""
+    r"""[^\s"'`/\\:.=,;$()\[\]{}<>]{6,64}`""")
+
+def values_of(label, m):
+    """The values one of VALUE_RULES matched: every one in a prose run, else one."""
+    return PROSE_VALUE.findall(m.group(0)) if label == PROSE else [m.group("value")]
+
 def is_ignored(label, m, line, id_spans):
+    # Here a match is ignored only when EVERY value in it is a placeholder or a
+    # vendor's published sample, so one of those cannot hide a real value beside it.
+    if label in VALUE_RULES:
+        return all(PLACEHOLDER.search(v) or any(s in v for s in KNOWN_PUBLIC_SAMPLES)
+                   for v in values_of(label, m))
     # A placeholder word inside the match. For an assignment it must be in the
     # value: YOUR_ or FAKE_ in the variable name says nothing about the value.
     text = m.string[value_start(m):m.end()] if label == ASSIGNMENT else m.group(0)
@@ -535,12 +592,17 @@ def is_ignored(label, m, line, id_spans):
 def fires(label, rx, line, id_spans):
     """True when any match of this detector on the line is not ignored. After an
     ignored match the search resumes INSIDE it, so a key that starts there is
-    looked at too."""
+    looked at too. A prose match already holds every value its run can reach, so
+    there the search resumes after it; resuming inside would read a long run of
+    placeholders once per word in it."""
     m = rx.search(line)
     while m:
         if not is_ignored(label, m, line, id_spans):
             return True
-        m = rx.search(line, value_start(m) if label == ASSIGNMENT else m.start() + 1)
+        if label == PROSE:
+            m = rx.search(line, m.end())
+        else:
+            m = rx.search(line, value_start(m) if label == ASSIGNMENT else m.start() + 1)
     return False
 
 findings = []

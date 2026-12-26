@@ -186,6 +186,40 @@ jobs:
           bash tests/secret_scan_gate_test.sh
           echo ">> Restored gate is green again."
 
+      - name: Prove the suite still sees a skip that covers a whole line
+        # GTM-12302 made each skip reason cover one match, never the rest of its
+        # line. The mutation widens the placeholder reason back to the whole line,
+        # so a real key passes when the word "example" merely follows it. The step
+        # requires that one case by name, not only a red suite.
+        run: |
+          set -euo pipefail
+          cp scripts/secret_scan_gate.sh /tmp/secret_gate4.bak
+
+          python3 <<'PY'
+          import pathlib, sys
+          p = pathlib.Path("scripts/secret_scan_gate.sh")
+          t = p.read_text()
+          needle = "text = m.string[value_start(m):m.end()] if label == ASSIGNMENT else m.group(0)"
+          if needle not in t:
+              sys.exit("mutation target not found; update this step alongside the gate")
+          p.write_text(t.replace(needle, "text = line", 1))
+          PY
+
+          rc=0
+          bash tests/secret_scan_gate_test.sh >/tmp/secret_mutant4.out 2>&1 || rc=$?
+          cp /tmp/secret_gate4.bak scripts/secret_scan_gate.sh
+
+          if [ "$rc" -eq 0 ] || ! grep -q "FAIL  line_key_then_for_example " /tmp/secret_mutant4.out; then
+            echo "!! The suite did not report a placeholder word that excuses its whole line."
+            echo "   A real key beside the word \"example\" would pass and nothing would say so."
+            tail -20 /tmp/secret_mutant4.out
+            exit 1
+          fi
+          echo ">> Mutation correctly turned the suite red."
+
+          bash tests/secret_scan_gate_test.sh
+          echo ">> Restored gate is green again."
+
       - name: Gate this repo with its own junk check
         run: bash scripts/junk_file_gate.sh --audit
 
@@ -198,10 +232,11 @@ jobs:
   secret-scan-wired:
     # GTM-8555. The suites above prove secret_scan_gate.sh works; this proves the
     # "Secret scan" step in gate.yml is WIRED. It lifts the step's run block out of
-    # gate.yml, checks its tier-a guard, and executes it verbatim against throwaway
-    # fixture repositories: a secret-shaped line must fail, the clean head must pass
+    # gate.yml, checks which tiers reach it with and without the secret_scan input,
+    # and executes it verbatim against throwaway fixture repositories: a
+    # secret-shaped line and a password in prose must fail, the clean head must pass
     # 1 of 1, a deletion-only or empty diff must pass, and a scan that reads 0 of a
-    # non-deletion path must be refused.
+    # non-deletion path must be refused. It also runs the job summary step.
     name: Prove the gate's secret-scan step is wired
     runs-on: ubuntu-24.04
     timeout-minutes: 5

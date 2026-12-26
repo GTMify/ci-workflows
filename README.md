@@ -30,7 +30,19 @@ Pin to `@v1`, never `@main`. `v1` is a tag that moves only deliberately, so a ba
 | `b` | Repos that build and deploy | junk, shell, plus `build_cmd` must succeed |
 | `c` | Content and docs repos | junk only |
 
-The tier `a` secret scan runs `scripts/secret_scan_gate.sh` over the pull request's changed paths and refuses a scan that read 0 paths when the diff adds or changes any; in CI only its PATTERN layer runs, because no env file exists there for the VALUE layer to compare against.
+Tier `b` and `c` repos can add the secret scan with `secret_scan: true`. It is off by default, so a caller that leaves it out runs exactly the checks above:
+
+```yaml
+    with:
+      tier: c
+      secret_scan: true
+```
+
+The input is newer than the `v2` tag. Point both `uses:` and `ci_ref` at a ref that has it, or the call fails on an unknown input.
+
+The last step always writes one line to the job summary naming every check as run or not run. A check skipped because an earlier one failed reads as not run.
+
+The secret scan runs `scripts/secret_scan_gate.sh` over the pull request's changed paths and refuses a scan that read 0 paths when the diff adds or changes any; in CI only its PATTERN layer runs, because no env file exists there for the VALUE layer to compare against.
 
 Tier B passes its build command in:
 
@@ -58,6 +70,20 @@ Two properties worth knowing:
 
 If a flagged path is genuinely intended content, add it to `.ci-junk-allowlist` in the repo root, one glob per line, with a comment saying why. A gate with no legitimate override gets switched off the first time it is wrong.
 
+## Passwords in the secret scan
+
+Most patterns in `scripts/secret_scan_gate.sh` look for a vendor's prefix. Three look for a password that has none:
+
+| Label | What it flags |
+| :-- | :-- |
+| `credential in prose` | The word password, passwd, passphrase or passcode, then a backticked value of 6 to 64 characters with a letter and a digit, within 120 characters on the same line |
+| `credential assignment` | A quoted literal assigned to an uppercase name that is, or ends in, PASSWORD, PASSWD or PASSPHRASE |
+| `credential typed into a field` | A quoted literal passed to `.type(` or `.fill(` after a quoted selector that names a password field |
+
+A placeholder word excuses one of these only when it is inside the value, so a made-up test value needs `FAKE` in the literal itself. Templates, shell variables, `op://` references and a lone redaction marker are not matched by the last two.
+
+Other tools copy this pattern list and compare it entry by entry. Add new patterns at the end, each as one `re.compile` string with no flags.
+
 ## Enforcement, and its limit
 
 The GTMify org is on the free plan, where branch protection and rulesets return `403 Upgrade to GitHub Pro` on private repos. These checks therefore **run and show red on a pull request but cannot be made required**.
@@ -72,8 +98,13 @@ Off by default. The linter lives in the private `GTMify/claude-house-style` repo
 
 ```bash
 tests/junk_file_gate_test.sh
+tests/frontmatter_gate_test.sh
+tests/secret_scan_gate_test.sh
+tests/gate_secret_scan_wiring.sh
 ```
 
-35 cases, one throwaway git repo each, dirty in exactly one way. Two of them carry most of the value: `ignored_but_present` proves the tracked-only property, and `icon_in_a_longer_name` pins a real false-positive class that once made `auto_commit_on_exit.sh` silently drop work whose only sin was a filename containing the word Icon.
+The last one checks `gate.yml` itself: which steps each tier runs, the Secret scan step against fixture repos, and the job summary line.
+
+The junk suite holds 35 cases, one throwaway git repo each, dirty in exactly one way. Two of them carry most of the value: `ignored_but_present` proves the tracked-only property, and `icon_in_a_longer_name` pins a real false-positive class that once made `auto_commit_on_exit.sh` silently drop work whose only sin was a filename containing the word Icon.
 
 The suite has been observed failing, not just passing. Removing the worktree pattern from the gate turns 3 cases red, which is the check that the tests are actually asserting something.

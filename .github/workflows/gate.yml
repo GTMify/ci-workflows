@@ -49,6 +49,14 @@ on:
         required: false
         type: boolean
         default: false
+      secret_scan:
+        description: >
+          Run the secret scan on tier b or c as well. Tier a always runs it. Meant
+          for a content repository, whose prose can hold a password no other check
+          reads.
+        required: false
+        type: boolean
+        default: false
       ci_ref:
         description: "Ref of this repo to load scripts from. Keep in step with the caller's `uses:` tag."
         required: false
@@ -102,6 +110,7 @@ jobs:
           fi
 
       - name: Junk-file gate
+        id: junk
         # Runs on every tier. This is the check that pays for itself: nothing
         # stopped 33 worktree gitlinks and a SQLite write-ahead log from becoming
         # tracked in the app repo, which drove local master 19 commits off origin.
@@ -114,7 +123,8 @@ jobs:
           fi
 
       - name: Secret scan
-        if: inputs.tier == 'a'
+        id: secret_scan
+        if: inputs.tier == 'a' || inputs.secret_scan
         # GTM-8555. The same scripts/secret_scan_gate.sh the gtmify-config
         # pre-commit hook runs, so CI and the hook apply one rule set. Only the
         # PATTERN layer runs here: CI has no env file, so the value layer reports
@@ -190,13 +200,14 @@ jobs:
             exit 1
           fi
           # The script's M, compared like with like. In secret_scan_gate.sh, M is
-          # SSG_TOTAL, the line count of ALL_PATHS (lines 129-133, printed at
-          # 421-428): in diff mode every status of "git diff --name-only
-          # BASE...HEAD" (line 118), in audit mode "git ls-files" (line 111). The
-          # scanned list PATHS is the ACMRT subset (line 119), or ALL_PATHS itself
-          # in audit (line 112). It names the difference "deleted": total minus
-          # len(paths) at lines 422-424, or all of M on the no-paths branch at
-          # lines 135-141. ACMRT is in_scope here, so the exact relation is
+          # SSG_TOTAL, the line count of ALL_PATHS, printed under the heading "THE
+          # VERDICT, WITH ITS DENOMINATOR". The script's case "$MODE" block sets
+          # ALL_PATHS: under diff) every status of "git diff --name-only
+          # BASE...HEAD", under audit) "git ls-files". The scanned list PATHS is the
+          # ACMRT subset under diff), or ALL_PATHS itself under audit). It names the
+          # difference "deleted": total minus len(paths) in the verdict, or all of M
+          # in the branch that tests for an empty PATHS. ACMRT is in_scope here, so
+          # the exact relation is
           #   M == in_scope + deleted
           # where deleted is that named skip, 0 when absent and always 0 in audit.
           if [ "$total" -ne $((in_scope + deleted)) ]; then
@@ -215,6 +226,7 @@ jobs:
           echo ">> secret scan step: ${checked} read plus ${skipped} named skip(s) = ${accounted} accounted for, of ${in_scope} non-deletion path(s) in scope; M ${total} = ${in_scope} + ${deleted} deleted."
 
       - name: Shell gate
+        id: shell
         if: inputs.tier == 'a' || inputs.tier == 'b'
         # shellcheck is preinstalled on the ubuntu runner images.
         run: |
@@ -226,6 +238,7 @@ jobs:
           fi
 
       - name: Settings gate
+        id: settings
         if: inputs.tier == 'a'
         # Resolves every script path settings.json references and asserts it exists
         # and is executable. Rewrites the "$HOME"/.claude/ prefix to the repo root,
@@ -233,6 +246,7 @@ jobs:
         run: bash .ci-workflows/scripts/settings_gate.sh
 
       - name: Hook smoke
+        id: hook
         if: inputs.tier == 'a'
         # Only runs hooks that advertise a --dry-run flag. A hook is arbitrary code
         # with side effects (one commits and pushes), so anything without a declared
@@ -240,6 +254,7 @@ jobs:
         run: bash .ci-workflows/scripts/hook_smoke.sh
 
       - name: Frontmatter gate
+        id: frontmatter
         if: inputs.tier == 'a'
         # A skill with no description never triggers, and never errors either. It
         # looks installed and does nothing.
@@ -252,6 +267,7 @@ jobs:
           node-version: ${{ inputs.node_version }}
 
       - name: Build
+        id: build
         if: inputs.tier == 'b' && inputs.build_cmd != ''
         # The point is to fail on the pull request rather than at deploy time.
         # Several of these repos deploy through Vercel, which builds anyway; the
@@ -267,6 +283,7 @@ jobs:
           token: ${{ secrets.house_style_token }}
 
       - name: House-style gate
+        id: house_style
         if: inputs.house_style
         run: |
           set -euo pipefail
@@ -291,3 +308,31 @@ jobs:
             exit 1
           fi
           echo ">> house style passed."
+
+      - name: Say which checks ran
+        if: always()
+        # GTM-13191. A green gate says nothing about a check that never ran, so one
+        # line in the job summary names all eight. It reads each step's outcome
+        # rather than the inputs: a check skipped after an earlier failure was asked
+        # for and still did not run. tests/gate_secret_scan_wiring.sh runs this
+        # block verbatim. Keep it the last step.
+        env:
+          JUNK: ${{ steps.junk.outcome }}
+          SECRET_SCAN: ${{ steps.secret_scan.outcome }}
+          SHELL_GATE: ${{ steps.shell.outcome }}
+          SETTINGS: ${{ steps.settings.outcome }}
+          HOOK: ${{ steps.hook.outcome }}
+          FRONTMATTER: ${{ steps.frontmatter.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          HOUSE_STYLE: ${{ steps.house_style.outcome }}
+        run: |
+          set -euo pipefail
+          state() {
+            case "$1" in
+              success|failure) printf 'run' ;;
+              *) printf 'not run' ;;
+            esac
+          }
+          printf 'Gate checks: junk %s, secret scan %s, shell %s, settings %s, hook %s, frontmatter %s, build %s, house style %s.\n' \
+            "$(state "$JUNK")" "$(state "$SECRET_SCAN")" "$(state "$SHELL_GATE")" "$(state "$SETTINGS")" \
+            "$(state "$HOOK")" "$(state "$FRONTMATTER")" "$(state "$BUILD")" "$(state "$HOUSE_STYLE")" >> "$GITHUB_STEP_SUMMARY"
