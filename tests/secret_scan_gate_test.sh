@@ -722,6 +722,34 @@ line_case "prose_brace_in_between"         pass "" "password { x } ${BT}$PW${BT}
 line_case "prose_longer_word"              pass "" "passwords ${BT}$PW${BT}, password_hint ${BT}$PW${BT}"
 line_case "prose_value_on_next_line"       pass "" "$(printf 'The password is\n%s%s%s' "$BT" "$PW" "$BT")"
 
+# GTM-13442. A value that ends in a backslash runs on to the next quote mark of
+# its own kind, so words after the real value land inside it. Only what comes
+# before the first such quote mark, escaped or not, may excuse the match.
+line_case "assign_word_after_single"       fail "$ASSIGN" "PASSWORD='$PW\\'  # sample, isn't live"
+line_case "assign_word_after_double"       fail "$ASSIGN" "PASSWORD=\"$PW\\\"  # sample, not \"live"
+line_case "assign_word_after_backtick"     fail "$ASSIGN" "PASSWORD=${BT}$PW_WORD\\${BT}  # sample, not ${BT}live"
+line_case "assign_key_after_single"        fail "$ASSIGN" "PASSWORD='$PW\\'  # $STRIPE_DOC_KEY isn't live"
+line_case "assign_key_after_double"        fail "$ASSIGN" "PASSWORD=\"$PW\\\"  # $STRIPE_DOC_KEY not \"live"
+line_case "assign_key_after_backtick"      fail "$ASSIGN" "PASSWORD=${BT}$PW_WORD\\${BT}  # $STRIPE_DOC_KEY not ${BT}live"
+line_case "typed_word_after_single"        fail "$TYPED" "page.fill('#password', '$PW\\'); // sample, isn't live"
+line_case "typed_word_after_double"        fail "$TYPED" "page.fill('#password', \"$PW\\\"); // sample, not \"live"
+line_case "typed_word_after_backtick"      fail "$TYPED" "page.fill('#password', ${BT}$PW_WORD\\${BT}); // sample, not ${BT}live"
+line_case "typed_key_after_single"         fail "$TYPED" "page.fill('#password', '$PW\\'); // $STRIPE_DOC_KEY isn't live"
+line_case "typed_key_after_double"         fail "$TYPED" "page.fill('#password', \"$PW\\\"); // $STRIPE_DOC_KEY not \"live"
+line_case "typed_key_after_backtick"       fail "$TYPED" "page.fill('#password', ${BT}$PW_WORD\\${BT}); // $STRIPE_DOC_KEY not ${BT}live"
+# The accepted cost: a made-up value needs its FAKE before an escaped quote.
+line_case "assign_fake_after_escaped"      fail "$ASSIGN" "PASSWORD='$PW\\'$PW_FAKE'"
+line_case "typed_fake_after_escaped"       fail "$TYPED" "page.fill('#password', '$PW\\'$PW_FAKE')"
+# Still ignored: the excuse comes first, or the quote mark is of another kind.
+line_case "assign_fake_before_escaped"     pass "" "PASSWORD='$PW_FAKE\\'$PW'"
+line_case "typed_fake_before_escaped"      pass "" "page.fill('#password', '$PW_FAKE\\'$PW')"
+line_case "assign_key_before_escaped"      pass "" "PASSWORD='$STRIPE_DOC_KEY\\'$PW'"
+line_case "typed_key_before_escaped"       pass "" "page.fill('#password', '$STRIPE_DOC_KEY\\'$PW')"
+line_case "assign_fake_after_other_quote"  pass "" "PASSWORD=\"it's$PW_FAKE\""
+line_case "typed_fake_after_other_quote"   pass "" "page.fill('#password', \"it's$PW_FAKE\")"
+line_case "assign_fake_after_other_escaped" pass "" "PASSWORD=\"it\\'s$PW_FAKE\""
+line_case "typed_fake_after_other_escaped" pass "" "page.fill('#password', \"it\\'s$PW_FAKE\")"
+
 # A finding names the file, the line and the label, and never the value.
 # hidden_case <name> <label> <line>
 hidden_case() {

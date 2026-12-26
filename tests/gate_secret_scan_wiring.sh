@@ -385,11 +385,32 @@ run_step diff main
 expect "allowlist-only change with no allowlisted skip passes" 0 "1 read plus 0 named skip(s) = 1 accounted for, of 1"
 
 # ── Stubbed script: output that under-counts, without touching the real one ──
+# The step refuses a script that lacks any of these names (GTM-13442), so each
+# stand-in holds all three unless a case says otherwise. A stand-in leaves a file
+# behind when it runs, which is how a case proves that it never did. The copy of
+# gate.yml beside it holds the names too, so a check that looked anywhere but in
+# the script would find them there.
 STUB="$WORK/stub"
-mkdir -p "$STUB/scripts"
-use_stub() {  # use_stub <stdout of the stubbed secret_scan_gate.sh>
-  printf '#!/usr/bin/env bash\ncat <<'"'"'OUT'"'"'\n%s\nOUT\n' "$1" > "$STUB/scripts/secret_scan_gate.sh"
+STUB_RAN="$WORK/stub_ran"
+RULE_PROSE="credential in prose"
+RULE_ASSIGN="credential assignment"
+RULE_TYPED="credential typed into a field"
+mkdir -p "$STUB/scripts" "$STUB/.github/workflows"
+cp "$GATE" "$STUB/.github/workflows/gate.yml"
+write_stub() {  # write_stub <its stdout> <rule name it holds ...>
+  local out="$1" name
+  shift
+  rm -f "$STUB_RAN"
+  {
+    printf '#!/usr/bin/env bash\n'
+    for name in "$@"; do printf '# rule: %s\n' "$name"; done
+    printf ': > "%s"\n' "$STUB_RAN"
+    printf 'cat <<'"'"'OUT'"'"'\n%s\nOUT\n' "$out"
+  } > "$STUB/scripts/secret_scan_gate.sh"
   ln -sfn "$STUB" "$FX/.ci-workflows"
+}
+use_stub() {  # use_stub <stdout of the stubbed secret_scan_gate.sh>
+  write_stub "$1" "$RULE_PROSE" "$RULE_ASSIGN" "$RULE_TYPED"
 }
 use_real() { ln -sfn "$ROOT" "$FX/.ci-workflows"; }
 
@@ -442,6 +463,47 @@ use_stub ">> secret scan passed. 1 of 2 path(s) checked, mode=diff.
 >>   skipped: 1 allowlisted in .secret-scan-allow"
 run_step diff main
 expect "stub: an allowlisted skip in a PR that changes the allowlist is refused" nonzero "this PR changes .secret-scan-allow and the scan skipped 1 path(s) as allowlisted"
+
+# GTM-13442: scripts loaded from an older ref than the workflow hold none, or not
+# all, of the three password rules. Each stand-in below prints the summary of a
+# clean scan that adds up, so only the check for the names can refuse it.
+scenario oldscripts
+printf 'plain text\n' > "$FX/notes.txt"
+git -C "$FX" add notes.txt && git -C "$FX" commit -q -m oldscripts
+CLEAN_DIFF=">> secret scan passed. 1 of 1 path(s) checked, mode=diff."
+CLEAN_AUDIT=">> secret scan passed. 4 of 4 path(s) checked, mode=audit."
+
+refused_unscanned() {  # refused_unscanned <label> <the names the message must list>
+  local label="$1" why=""
+  [ "$RC" -ne 0 ] || why="the step passed"
+  printf '%s\n' "$OUT" | grep -qF -- "no rule named: $2. " || why="${why:-the message does not list exactly: $2}"
+  printf '%s\n' "$OUT" | grep -qF -- "Set ci_ref to the same ref as uses:" || why="${why:-the message does not say to set ci_ref}"
+  [ ! -e "$STUB_RAN" ] || why="${why:+$why, and }the script was run"
+  if [ -z "$why" ]; then ok "$label (rc=$RC)"; else bad "$label (rc=$RC): $why"; fi
+  printf '%s\n' "$OUT" | sed 's/^/       | /'
+}
+
+# The control: with all three names the same stand-in runs and the step passes.
+use_stub "$CLEAN_DIFF"
+run_step diff main
+expect "old scripts: a script with all three names is scanned with" 0 "1 read plus 0 named skip(s) = 1 accounted for, of 1"
+if [ -e "$STUB_RAN" ]; then ok "old scripts: that stand-in left its file"; else bad "old scripts: that stand-in left no file, so the cases below prove nothing"; fi
+
+write_stub "$CLEAN_DIFF" "$RULE_ASSIGN" "$RULE_TYPED"
+run_step diff main
+refused_unscanned "old scripts: no prose rule is refused before the scan" "$RULE_PROSE"
+write_stub "$CLEAN_DIFF" "$RULE_PROSE" "$RULE_TYPED"
+run_step diff main
+refused_unscanned "old scripts: no assignment rule is refused before the scan" "$RULE_ASSIGN"
+write_stub "$CLEAN_DIFF" "$RULE_PROSE" "$RULE_ASSIGN"
+run_step diff main
+refused_unscanned "old scripts: no typed rule is refused before the scan" "$RULE_TYPED"
+write_stub "$CLEAN_DIFF"
+run_step diff main
+refused_unscanned "old scripts: none of the rules is refused before the scan" "$RULE_PROSE, $RULE_ASSIGN, $RULE_TYPED"
+write_stub "$CLEAN_AUDIT"
+run_step audit ""
+refused_unscanned "old scripts: audit mode is refused before the scan too" "$RULE_PROSE, $RULE_ASSIGN, $RULE_TYPED"
 use_real
 
 # GTM-8563: the summary and rest parses must not pipe into head. Under pipefail
