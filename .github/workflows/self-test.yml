@@ -87,6 +87,11 @@ jobs:
         # GTM-1590 fixed: --diff-filter=ACM drops renamed files, so an
         # edited-and-moved file ships unscanned. That shipped for weeks and the
         # gate reported "passed" every time, so the suite has to be able to see it.
+        #
+        # This step and the four secret-scan drills after it each require one line
+        # (GTM-10464): the named case, ending "expected fail got pass". A suite that
+        # is merely red proves nothing about that case, and a gate that crashes
+        # prints a different ending, because a crash is a refusal too.
         run: |
           set -euo pipefail
           cp scripts/secret_scan_gate.sh /tmp/secret_gate.bak
@@ -105,8 +110,8 @@ jobs:
           bash tests/secret_scan_gate_test.sh >/tmp/secret_mutant.out 2>&1 || rc=$?
           cp /tmp/secret_gate.bak scripts/secret_scan_gate.sh
 
-          if [ "$rc" -eq 0 ]; then
-            echo "!! The suite PASSED with renamed files excluded from the scan."
+          if [ "$rc" -eq 0 ] || ! grep -qE '^ *FAIL  rename_plus_edit_is_scanned +expected fail got pass$' /tmp/secret_mutant.out; then
+            echo "!! The suite did not report a renamed file left out of the scan."
             echo "   The tests are not asserting what they claim to assert."
             tail -20 /tmp/secret_mutant.out
             exit 1
@@ -140,8 +145,8 @@ jobs:
           bash tests/secret_scan_gate_test.sh >/tmp/secret_mutant2.out 2>&1 || rc=$?
           cp /tmp/secret_gate2.bak scripts/secret_scan_gate.sh
 
-          if [ "$rc" -eq 0 ]; then
-            echo "!! The suite PASSED with vendor/ skipped unconditionally again."
+          if [ "$rc" -eq 0 ] || ! grep -qE '^ *FAIL  vendor_path_is_scanned +expected fail got pass$' /tmp/secret_mutant2.out; then
+            echo "!! The suite did not report vendor/ being skipped unconditionally again."
             echo "   First-party vendor content would go unscanned and nothing would say so."
             tail -20 /tmp/secret_mutant2.out
             exit 1
@@ -154,9 +159,10 @@ jobs:
       - name: Prove the suite still sees an unreviewed merge parent
         # GTM-10456. On a conflicted merge-up the gate counts MERGE_HEAD's
         # allowlist line only when MERGE_HEAD is an ancestor of origin/staging or
-        # origin/main. The mutation drops that ancestor check, so MERGE_HEAD counts
-        # unconditionally; the unreviewed-branch case must then go red, which
-        # proves it cannot pass vacuously.
+        # origin/main. The mutation drops that ancestor check, so every protected
+        # ref that exists is treated as containing MERGE_HEAD; the
+        # unreviewed-branch case must then go red, which proves it cannot pass
+        # vacuously. The tip check stays in place here and has its own drill below.
         run: |
           set -euo pipefail
           cp scripts/secret_scan_gate.sh /tmp/secret_gate3.bak
@@ -165,20 +171,54 @@ jobs:
           import pathlib, sys
           p = pathlib.Path("scripts/secret_scan_gate.sh")
           t = p.read_text()
-          needle = "if merge_sha and merge_head_is_reviewed(merge_sha):"
+          needle = "inside = tip_contains(tip, sha)"
           if needle not in t:
               sys.exit("mutation target not found; update this step alongside the gate")
-          p.write_text(t.replace(needle, "if merge_sha:", 1))
+          p.write_text(t.replace(needle, "inside = True", 1))
           PY
 
           rc=0
           bash tests/secret_scan_gate_test.sh >/tmp/secret_mutant3.out 2>&1 || rc=$?
           cp /tmp/secret_gate3.bak scripts/secret_scan_gate.sh
 
-          if [ "$rc" -eq 0 ]; then
-            echo "!! The suite PASSED with MERGE_HEAD's allowlist counted unconditionally."
+          if [ "$rc" -eq 0 ] || ! grep -qE '^ *FAIL  merge_of_unreviewed_branch_is_red +expected fail got pass$' /tmp/secret_mutant3.out; then
+            echo "!! The suite did not report an allowlist line counted from an unreviewed parent."
             echo "   Merging an unreviewed branch could exempt its own secret and nothing would say so."
             tail -20 /tmp/secret_mutant3.out
+            exit 1
+          fi
+          echo ">> Mutation correctly turned the suite red."
+
+          bash tests/secret_scan_gate_test.sh
+          echo ">> Restored gate is green again."
+
+      - name: Prove the suite still sees a revived allowlist line
+        # GTM-10464. MERGE_HEAD's allowlist line counts only while it is still at
+        # the tip of every protected ref that contains MERGE_HEAD. The mutation
+        # drops that tip check and leaves the ancestor check in place, so an old
+        # staging commit brings back a line staging has since removed.
+        run: |
+          set -euo pipefail
+          cp scripts/secret_scan_gate.sh /tmp/secret_gate5.bak
+
+          python3 <<'PY'
+          import pathlib, sys
+          p = pathlib.Path("scripts/secret_scan_gate.sh")
+          t = p.read_text()
+          needle = 'lines = lines & allow_at(tip + ":.secret-scan-allow")'
+          if needle not in t:
+              sys.exit("mutation target not found; update this step alongside the gate")
+          p.write_text(t.replace(needle, "pass", 1))
+          PY
+
+          rc=0
+          bash tests/secret_scan_gate_test.sh >/tmp/secret_mutant5.out 2>&1 || rc=$?
+          cp /tmp/secret_gate5.bak scripts/secret_scan_gate.sh
+
+          if [ "$rc" -eq 0 ] || ! grep -qE '^ *FAIL  merge_revived_line_is_red +expected fail got pass$' /tmp/secret_mutant5.out; then
+            echo "!! The suite did not report an allowlist line that staging has removed."
+            echo "   Merging an old commit could bring back its exemption and nothing would say so."
+            tail -20 /tmp/secret_mutant5.out
             exit 1
           fi
           echo ">> Mutation correctly turned the suite red."
@@ -209,7 +249,7 @@ jobs:
           bash tests/secret_scan_gate_test.sh >/tmp/secret_mutant4.out 2>&1 || rc=$?
           cp /tmp/secret_gate4.bak scripts/secret_scan_gate.sh
 
-          if [ "$rc" -eq 0 ] || ! grep -q "FAIL  line_key_then_for_example " /tmp/secret_mutant4.out; then
+          if [ "$rc" -eq 0 ] || ! grep -qE '^ *FAIL  line_key_then_for_example +expected fail got pass$' /tmp/secret_mutant4.out; then
             echo "!! The suite did not report a placeholder word that excuses its whole line."
             echo "   A real key beside the word \"example\" would pass and nothing would say so."
             tail -20 /tmp/secret_mutant4.out

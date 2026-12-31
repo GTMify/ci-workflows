@@ -306,6 +306,19 @@ conflicted_merge() {
   stage_file "$d" "src/keep.js" "resolved by hand"
 }
 
+# allow_on_top <repo> <parent> <content>: print the id of a new commit on <parent>
+# that changes only .secret-scan-allow, to <content>. It moves no branch and leaves
+# the index and the working tree alone, so it is safe in the middle of a merge.
+allow_on_top() {
+  local d="$1" blob tree
+  blob="$(printf '%s\n' "$3" | git -C "$d" hash-object -w --stdin)"
+  tree="$({
+    git -C "$d" ls-tree "$2" | grep -v '\.secret-scan-allow$'
+    printf '100644 blob %s\t.secret-scan-allow\n' "$blob"
+  } | git -C "$d" mktree)"
+  git -C "$d" commit-tree -p "$2" -m "change the allowlist" "$tree"
+}
+
 # 1. The allow line exists only on staging, which origin/staging contains. It
 #    was reviewed there, so it predates this change on the parent merged in.
 d="$(new_repo)"
@@ -317,16 +330,18 @@ git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse MERG
 check "merge_up_of_reviewed_parent_passes" pass "$d" "1 allowlisted in .secret-scan-allow"
 
 # 2. The same merge, but the parent merged in is reachable from neither
-#    origin/staging nor origin/main. Both refs exist and point at the baseline,
-#    so the ancestor check, and nothing else, is what refuses it.
+#    origin/staging nor origin/main. Both refs exist and point at a separate
+#    commit off the baseline that carries the same allow line, so the tip check
+#    is satisfied and the ancestor check, and nothing else, is what refuses it.
 d="$(new_repo)"
 base="$(git -C "$d" rev-parse HEAD)"
 merge_fixture "$d"
 commit_file "$d" ".secret-scan-allow" "config/known.js  # never reviewed"
 commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
 conflicted_merge "$d"
-git -C "$d" update-ref refs/remotes/origin/staging "$base"
-git -C "$d" update-ref refs/remotes/origin/main "$base"
+other="$(allow_on_top "$d" "$base" "config/known.js  # reviewed elsewhere")"
+git -C "$d" update-ref refs/remotes/origin/staging "$other"
+git -C "$d" update-ref refs/remotes/origin/main "$other"
 check "merge_of_unreviewed_branch_is_red" fail "$d" "aws access key id"
 
 # 3. The parent merged in is reviewed and carries the plant but no allow line;
@@ -351,6 +366,73 @@ conflicted_merge "$d"
 git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse MERGE_HEAD)"
 stage_file "$d" ".secret-scan-allow" "# nothing exempt any more"
 check "merge_result_allow_removal_rescans" fail "$d" "aws access key id"
+
+echo
+echo "== GTM-10464: a merge parent's line counts only while every protected tip has it =="
+
+# reviewed_merge <repo>: the state of case 1 above before any protected ref is set.
+# The allow line and the plant are on MERGE_HEAD, in the index and in the working
+# tree, and HEAD has neither. With origin/staging at MERGE_HEAD this would pass, so
+# in each case below only the one thing it changes is what refuses the plant.
+reviewed_merge() {
+  local d="$1"
+  merge_fixture "$d"
+  commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed on staging"
+  commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+  conflicted_merge "$d"
+}
+
+# Neither protected ref exists, so nothing shows that the parent was reviewed.
+d="$(new_repo)"
+reviewed_merge "$d"
+check "merge_no_protected_ref_is_red" fail "$d" "aws access key id"
+
+# The MERGE_HEAD file holds a branch name, not an id. The branch it names is the
+# protected tip, so a reader that hands the text to git unchecked would pass this.
+d="$(new_repo)"
+reviewed_merge "$d"
+git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse staging)"
+printf 'staging\n' > "$d/.git/MERGE_HEAD"
+check "merge_head_not_hex_is_red" fail "$d" "aws access key id"
+
+# Two ids, as a merge of two branches at once writes. Both are in origin/staging
+# and both carry the line, so it is the count alone that refuses it.
+d="$(new_repo)"
+reviewed_merge "$d"
+tip="$(git -C "$d" rev-parse staging)"
+git -C "$d" update-ref refs/remotes/origin/staging "$tip"
+printf '%s\n%s\n' "$tip" "$(git -C "$d" rev-parse staging~1)" > "$d/.git/MERGE_HEAD"
+check "merge_octopus_is_red" fail "$d" "aws access key id"
+
+# No merge at all: an ordinary commit stages the plant and its line together, and
+# a branch that happens to be named MERGE_HEAD points at the protected tip.
+d="$(new_repo)"
+merge_fixture "$d"
+commit_file "$d" ".secret-scan-allow" "config/known.js  # reviewed on staging"
+commit_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+tip="$(git -C "$d" rev-parse staging)"
+git -C "$d" update-ref refs/remotes/origin/staging "$tip"
+git -C "$d" update-ref refs/heads/MERGE_HEAD "$tip"
+git -C "$d" checkout -q feature
+stage_file "$d" ".secret-scan-allow" "config/known.js  # reviewed on staging"
+stage_file "$d" "config/known.js" "SOME_API_TOKEN = $FAKE_AWS"
+check "merge_head_branch_name_is_red" fail "$d" "aws access key id"
+
+# The parent is an old staging commit, and staging has since removed the line.
+d="$(new_repo)"
+reviewed_merge "$d"
+gone="$(allow_on_top "$d" staging "# nothing exempt any more")"
+git -C "$d" update-ref refs/remotes/origin/staging "$gone"
+check "merge_revived_line_is_red" fail "$d" "aws access key id"
+
+# The parent is in both protected refs. The staging tip still has the line and the
+# main tip does not, so a check that stops at the first ref would pass this.
+d="$(new_repo)"
+reviewed_merge "$d"
+gone="$(allow_on_top "$d" staging "# nothing exempt any more")"
+git -C "$d" update-ref refs/remotes/origin/staging "$(git -C "$d" rev-parse staging)"
+git -C "$d" update-ref refs/remotes/origin/main "$gone"
+check "merge_line_gone_from_one_tip_is_red" fail "$d" "aws access key id"
 
 echo
 echo "== false-positive classes measured in gtmify/app/vendor, all MUST PASS =="
